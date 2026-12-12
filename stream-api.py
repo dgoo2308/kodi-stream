@@ -1157,14 +1157,25 @@ class DownloadManager:
             if copy:
                 procs = [subprocess.Popen(mux, stdout=subprocess.PIPE, stderr=logf, text=True)]
             else:
-                dec, enc = transcode_cmds(path, probe, 0, q, mode, "x264")
-                logf.write("DEC: %s\nENC: %s\n" % (" ".join(dec), " ".join(enc)))
-                p1 = subprocess.Popen(nice + dec, stdout=subprocess.PIPE, stderr=logf)
-                p2 = subprocess.Popen(nice + enc, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=logf)
-                p1.stdout.close()
-                p3 = subprocess.Popen(mux, stdin=p2.stdout, stdout=subprocess.PIPE, stderr=logf, text=True)
-                p2.stdout.close()
-                procs = [p1, p2, p3]
+                # unified HW chain when the source fits (3 concurrent HW encodes = 2 live sessions +
+                # this download tested clean, 2026-12-12); otherwise the x264 pipe as before
+                job["enc"] = effective_encoder(CONFIG["default_encoder"], mode, probe)
+                if job["enc"] == "unified":
+                    enc = unified_cmd(path, probe, 0, q)
+                    logf.write("ENC: %s\n" % " ".join(enc))
+                    p2 = subprocess.Popen(nice + enc, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=logf)
+                    p3 = subprocess.Popen(mux, stdin=p2.stdout, stdout=subprocess.PIPE, stderr=logf, text=True)
+                    p2.stdout.close()
+                    procs = [p2, p3]
+                else:
+                    dec, enc = transcode_cmds(path, probe, 0, q, mode, "x264")
+                    logf.write("DEC: %s\nENC: %s\n" % (" ".join(dec), " ".join(enc)))
+                    p1 = subprocess.Popen(nice + dec, stdout=subprocess.PIPE, stderr=logf)
+                    p2 = subprocess.Popen(nice + enc, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=logf)
+                    p1.stdout.close()
+                    p3 = subprocess.Popen(mux, stdin=p2.stdout, stdout=subprocess.PIPE, stderr=logf, text=True)
+                    p2.stdout.close()
+                    procs = [p1, p2, p3]
             self.procs = procs
         logf.write("MUX: %s\n" % " ".join(mux))
         logf.flush()

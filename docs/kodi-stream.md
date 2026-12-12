@@ -331,6 +331,25 @@ Code (`stream-api.py`):
 - `allow_hw_encoder` is True; the page offers "Auto (HW when possible)" and "SW (x264)".
 - The chunked path (`_launch_chunked`) is kept in the code but nothing routes to it any more.
 
-Prepared **downloads** still use x264 (batch, `nice 19`). Switching them is a follow-up; it needs a
-check of a download encode running at the same time as a live session.
+Prepared **downloads** switched too, the same day: `DownloadManager._run` uses `effective_encoder(default_encoder)`,
+and `job["enc"]` records the choice.
+- **Concurrency check:** 3 HW encodes at once (2 live sessions + 1 download at `nice 19`) gave
+  0 streaks, about 3.5x real time each. `nice` doesn't slow the HW work.
+- **End to end:** The Bear S05E01 (10-bit HEVC, 21.75 min) was prepared at 720p in 112 s (about
+  11.7x), with a live session running alongside. Duration matched the source exactly.
+- **False positives on dark fades:** `streak.py` flagged 129 of the download's frames. They were
+  near-black fades (mean top-row luma 4–7), where the gradient ratio is noise; pixels matched a
+  software encode within 0.2 levels.
+
+**CPU per second of video** (The Bear, 5.1 EAC3):
+
+| stage | CPU |
+|---|---|
+| unified video chain | 4% of a core |
+| audio 5.1 EAC3 → AAC stereo (software) | 4.7% |
+| mux | 0.2% |
+| old SW-decode + x264 path | 322% |
+
+Because sessions and downloads run unpaced (8–12x), each shows as about one core for a short burst.
+`pace_readrate: 2` would spread a live session to about 20% of a core.
 
