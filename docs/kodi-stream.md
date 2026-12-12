@@ -30,8 +30,9 @@ untouched. Logout: `/_logout`.
 |---|---|---|
 | H.264 ≤1280w ≤3.5 Mbps 8-bit + AAC in MP4/MOV, no subtitle chosen | `direct` | nginx serves the file (range requests) |
 | same class but MKV / non-AAC audio / subtitle chosen | `remux` | ffmpeg-rkmpp `-c:v copy`, audio→AAC, HLS |
-| 8-bit H.264/HEVC/VP9/VP8/MPEG-2/AV1 | `transcode-hw` | mainline ffmpeg v4l2request decode → NV12 pipe → `h264_rkmpp` 720p 2.5 Mbps |
-| 10-bit / XviD / anything else | `transcode-sw` | mainline ffmpeg SW decode (8 thr) → same pipe (refused if MemAvailable < 800 MB) |
+| H.264/HEVC 8- or 10-bit 4:2:0 (encoder `auto`, the default since 2026-12-12) | `transcode-hw`, enc `unified` | ONE `/opt/ffmpeg-unified` process: v4l2request decode → RGA3 `scale_rkrga` → `h264_rkmpp` → mpegts pipe → mainline mux + AAC |
+| other 8-bit HW codecs (VP9/VP8/MPEG-2/AV1), or encoder `x264` chosen | `transcode-hw`, enc `x264` | mainline ffmpeg v4l2request decode → NV12 pipe → libx264 |
+| XviD / VC-1 / anything else | `transcode-sw`, enc `x264` | mainline ffmpeg SW decode (8 thr) → same pipe (refused if MemAvailable < 800 MB) |
 Sessions are HLS **EVENT** playlists (since 2026-10-31): every segment stays until Stop, encoded as
 fast as the box can (`pace_readrate: 0`; N = `-readrate N`; legacy `pace_realtime: true` = 1x), so a
 paused viewer never loses the place and a slow link can buffer ahead (~1.1 GB/h at 720p in the run
@@ -299,3 +300,37 @@ now lives in [nellika-auth](https://github.com/Nellika-Scratch-Pad/nellika-auth)
 kodi-stream `fe7d3b0`. This repo keeps only the stream.nellika.io vhost (`vps/stream.nellika.io.conf`,
 deployed with `vps/deploy.sh`, which refuses until nellika-auth is installed) and the per-person progress
 in `stream-api.py`. The sections above about stream-auth / sign-in v2 are history.
+
+## HW encode is back: the unified one-process chain (2026-12-12)
+The September smear was the **two-process** chain starving the VEPU580: mainline decode, then
+`hwdownload`, then a raw pipe, then the ffmpeg-rockchip encoder. The 10-bit NV15 bridge built on the
+box gives ONE ffmpeg (`/opt/ffmpeg-unified`, ffmpeg-rockchip 8.1 + LibreELEC v4l2-request patches)
+that does v4l2request decode → RGA3 `scale_rkrga` → `h264_rkmpp`, with frames staying in DMA buffers.
+
+Tested with the same `streak.py` metric as September, plus per-frame PSNR against a software reference:
+
+| test | September chain | unified chain |
+|---|---|---|
+| encode alone | 0 | 0 |
+| + 1–2 background 4K 10-bit HW decodes, high-motion clips | 10–281 | 0 |
+| + Kodi playing 4K on the TV (scanout on) | 152 | 0 |
+| + Kodi 4K + 2 extra decoders | 281 | 0 |
+| two kodi-stream sessions encoding at once | – | 0 |
+
+- PSNR against software is about 45 dB mean, with no low frames.
+- Speeds: H.264 1080p about 6x, 4K 10-bit HEVC → 720p about 5.6x, two sessions about 4x each.
+- Through the API, a 10-bit HEVC film produced 416 s of video in 25 s.
+
+Code (`stream-api.py`):
+- `default_encoder` `auto`. `effective_encoder()` picks `unified` when `unified_ok(probe)`, i.e. the
+  codec is in `unified_codecs`, the pix_fmt is in `unified_pix_fmts`, the binary exists and `/dev/rga`
+  exists. Otherwise it picks `x264`.
+- `unified_cmd()` builds the single-input video command. `force_original_aspect_ratio=0` makes the
+  output match `video_geometry()`.
+- Audio is muxed downstream as before (the encoder stays single-input).
+- `allow_hw_encoder` is True; the page offers "Auto (HW when possible)" and "SW (x264)".
+- The chunked path (`_launch_chunked`) is kept in the code but nothing routes to it any more.
+
+Prepared **downloads** still use x264 (batch, `nice 19`). Switching them is a follow-up; it needs a
+check of a download encode running at the same time as a live session.
+

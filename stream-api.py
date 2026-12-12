@@ -66,11 +66,15 @@ CONFIG = {
     "download_max_gb": 30,
     "extra_hw_frames": 12,
     "ffmpeg_x264": "/usr/bin/ffmpeg",  # software libx264 (~1 core @ realtime, 720p)
-    "default_encoder": "x264",         # "x264" | "rkmpp". SW encode (x264) is the shipping default;
-    "allow_hw_encoder": False,         # HW rkmpp still smears in real playback (DDR contention); chunked
-                                       # (pipe or concurrent 2nd input) — unfixable by config/rebuild this
-                                       # session (see docs/kodi-stream.md). While False the backend forces
-                                       # default_encoder and ignores a client "enc":"rkmpp" request.
+    # One-process HW chain (2026-12-12): v4l2request decode (8- AND 10-bit) -> RGA3 scale_rkrga ->
+    # h264_rkmpp, frames never leave DMA buffers. 0 smear under every load tested (Kodi 4K + 2 extra
+    # decoders, 2 sessions at once); see kodi-mediacenter docs/nv15-bridge-unified-ffmpeg-2026-12-12.md.
+    # Needs rga3.ko (/dev/rga). Sources it can't take (XviD, VC-1, 4:2:2, ...) fall back to x264.
+    "ffmpeg_unified": "/opt/ffmpeg-unified/bin/ffmpeg",
+    "unified_codecs": ["h264", "hevc"],
+    "unified_pix_fmts": ["yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"],
+    "default_encoder": "auto",         # "auto" (unified HW chain when the source fits, else x264) | "x264" | "rkmpp"
+    "allow_hw_encoder": True,          # False: the backend forces default_encoder and ignores the client's choice
     "debug_raw_tee": "",               # debug: directory; when set, the raw NV12 pipe is also written to <dir>/<session>.nv12
 }
 CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -520,6 +524,39 @@ def transcode_cmds(path, probe, offset, q, mode, enc="x264", pace=()):
     return dec, encode
 
 
+def unified_ok(probe):
+    """True when the one-process HW chain (unified_cmd) can take this source."""
+    v = probe["video"]
+    return bool(v) and v.get("codec_name") in CONFIG["unified_codecs"] \
+        and v.get("pix_fmt") in CONFIG["unified_pix_fmts"] \
+        and os.access(CONFIG["ffmpeg_unified"], os.X_OK) and os.path.exists("/dev/rga")
+
+
+def effective_encoder(enc, mode, probe):
+    """What a transcode really runs: "unified" (HW decode -> RGA3 -> h264_rkmpp, one process) or "x264".
+    "auto" and "rkmpp" both mean the unified chain when the source fits; otherwise x264 (the old
+    two-process rkmpp paths smeared under DDR contention and stay retired)."""
+    if mode in ("transcode-hw", "transcode-sw") and enc in ("auto", "rkmpp") and unified_ok(probe):
+        return "unified"
+    return "x264"
+
+
+def unified_cmd(path, probe, offset, q, pace=()):
+    """Video-only H.264 mpegts on stdout from the unified chain. Single input: audio is muxed
+    downstream, as with the other encoders."""
+    v = probe["video"]
+    ow, oh, fps = video_geometry(v, q[1])
+    ss = ["-ss", "%.3f" % offset] if offset > 0 else []
+    return [CONFIG["ffmpeg_unified"], "-nostdin", "-hide_banner", "-loglevel", "warning", *pace,
+            "-init_hw_device", "rkmpp=rk", "-filter_hw_device", "rk",
+            "-hwaccel", "v4l2request", "-hwaccel_output_format", "drm_prime",
+            "-extra_hw_frames", str(CONFIG["extra_hw_frames"]),
+            *ss, "-i", path, "-map", "0:%d" % v["index"], "-an", "-sn",
+            "-vf", "scale_rkrga=w=%d:h=%d:format=nv12:force_original_aspect_ratio=0" % (ow, oh),
+            "-c:v", "h264_rkmpp", "-b:v", q[2], "-g", str(int(round(fps * 2))), "-profile:v", "high",
+            "-f", "mpegts", "-"]
+
+
 def mem_available_kb():
     with open("/proc/meminfo") as f:
         for line in f:
@@ -680,6 +717,9 @@ class SessionManager:
             audio_idx = default_audio(probe)
         q = quality(qname)
         mode = decide(probe, audio_idx, sub_sel, q)
+        enc = effective_encoder(enc, mode, probe)
+        if enc == "unified":
+            mode = "transcode-hw"   # decide() marks 10-bit as transcode-sw; the unified chain decodes it in HW
         with self.lock:
             # this device's previous stream (seek / track change / next title) makes way first
             for sid, old in list(self.sessions.items()):
@@ -838,8 +878,8 @@ class SessionManager:
         s.producer.start()
 
     def _launch(self, s, path):
-        if s.enc == "rkmpp" and s.mode in ("transcode-hw", "transcode-sw"):
-            return self._launch_chunked(s, path)
+        # _launch_chunked (sequential decode->RAM->encode) is kept but no longer routed to: the
+        # unified one-process chain replaces it (effective_encoder never returns "rkmpp").
         v = s.probe["video"]
         logf = open(os.path.join(s.dir, "ffmpeg.log"), "w")
         ss = ["-ss", "%.3f" % s.offset] if s.offset > 0 else []
@@ -863,7 +903,11 @@ class SessionManager:
             s.procs.append(subprocess.Popen(cmd, cwd=s.dir, stdout=logf, stderr=logf))
             return
         # Stages 1+2 — decode -> raw NV12 pipe -> video-only encode -> H.264 mpegts pipe
-        dec, enc = transcode_cmds(path, s.probe, s.offset, s.q, s.mode, s.enc, pace)
+        # (unified: one process does decode + RGA3 scale + h264_rkmpp, no raw pipe)
+        if s.enc == "unified":
+            dec, enc = None, unified_cmd(path, s.probe, s.offset, s.q, pace)
+        else:
+            dec, enc = transcode_cmds(path, s.probe, s.offset, s.q, s.mode, s.enc, pace)
         # Stage 3 — mux encoded video (copy) + audio (AAC) into HLS. Mainline ffmpeg, no MPP. Input 0 =
         # encoded video from the pipe; input 1 = source file (audio), seeked to the offset so it aligns
         # with the already-offset video.
@@ -875,8 +919,14 @@ class SessionManager:
         mux = [CONFIG["ffmpeg_decode"], "-nostdin", "-hide_banner", "-loglevel", "warning",
                "-fflags", "+genpts", *mux_inputs, *mux_maps,
                "-c:v", "copy", *audio, *sub_args, *hls]
-        logf.write("DEC: %s\nENC: %s\nMUX: %s\n" % (" ".join(dec), " ".join(enc), " ".join(mux)))
+        logf.write("DEC: %s\nENC: %s\nMUX: %s\n" % (" ".join(dec or ["(in ENC)"]), " ".join(enc), " ".join(mux)))
         logf.flush()
+        if dec is None:   # unified: one process -> mux
+            p2 = subprocess.Popen(enc, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=logf)
+            p3 = subprocess.Popen(mux, stdin=p2.stdout, cwd=s.dir, stdout=logf, stderr=logf)
+            p2.stdout.close()
+            s.procs += [p2, p3]
+            return
         p1 = subprocess.Popen(dec, stdout=subprocess.PIPE, stderr=logf)
         src = p1.stdout
         tee = None
@@ -1346,7 +1396,7 @@ class Handler(BaseHTTPRequestHandler):
             if p == "/api/play":
                 res = SESSIONS.start(body["type"], int(body["id"]), float(body.get("offset") or 0),
                                      body.get("audio"), body.get("sub") or None,
-                                     (body.get("enc") if (CONFIG.get("allow_hw_encoder") and body.get("enc") in ("x264", "rkmpp"))
+                                     (body.get("enc") if (CONFIG.get("allow_hw_encoder") and body.get("enc") in ("auto", "x264", "rkmpp"))
                                       else CONFIG["default_encoder"]), body.get("quality"),
                                      str(body.get("client") or "")[:64] or None)
                 return self.send_json(res)

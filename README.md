@@ -25,11 +25,17 @@ iOS-Keychain-friendly cookie login. Companion to [torrent-adder](https://github.
   target is untouched; it drops any client `X-Auth-*` header, so home devices count as the owner).
 
 ## Encoder note (important)
-Video is encoded with **software x264** by default. The RK3588 VEPU580 hardware encoder was
-investigated at length: it corrupts the top macroblock rows under DDR/memory-bus contention (its
-reference reads get starved), which is unavoidable while decode/serve run alongside. x264 at 720p is
-~1 CPU core and clean everywhere. The hardware path (chunked decode→RAM→encode) is kept in the code
-behind `allow_hw_encoder` for the day the contention or the 10-bit NV15 re-encode path is solved.
+Since 2026-12-12 the default encoder is **`auto`**. H.264 and HEVC sources, 8-bit or 10-bit 4:2:0, go through
+**one** `/opt/ffmpeg-unified` process: V4L2 HW decode → RGA3 `scale_rkrga` → `h264_rkmpp`.
+The frames never leave DMA buffers. Every other source (XviD, VC-1, 4:2:2, …) falls back to software x264.
+
+The old two-process HW chain smeared under DDR contention. The unified chain scored **0 streaky
+frames** under every load tested:
+- Kodi playing 4K plus two extra 4K decoders
+- two sessions at once
+
+It needs the vendor RGA3 driver (`rga3.ko`, `/dev/rga`), which loads at boot. Box-side build and
+test record: kodi-mediacenter `docs/nv15-bridge-unified-ffmpeg-2026-12-12.md`.
 Full investigation and decisions: [`docs/kodi-stream.md`](docs/kodi-stream.md).
 
 ## Layout

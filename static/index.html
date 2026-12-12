@@ -142,7 +142,7 @@
     <label>Audio <select id="dAudio"></select></label>
     <label>Subtitles <select id="dSub"><option value="">Off</option></select></label>
     <label>Quality <select id="dQ"><option value="720p">720p</option><option value="540p">540p</option><option value="360p">360p</option></select></label>
-    <label>Encoder <select id="dEnc"><option value="x264">SW (x264)</option><option value="rkmpp">HW (rkmpp)</option></select></label>
+    <label>Encoder <select id="dEnc"><option value="auto">Auto (HW when possible)</option><option value="x264">SW (x264)</option></select></label>
   </div>
   <div class="row">
     <button class="primary" id="dResume" style="display:none">Resume</button>
@@ -184,7 +184,7 @@ const api = (p, opt) => fetch('/api' + p, opt).then(r => r.json());
 const post = (p, body) => api(p, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
 const fmt = s => { s = Math.max(0, Math.floor(s||0)); const h = Math.floor(s/3600), m = Math.floor(s%3600/60), x = s%60; return (h? h+':'+String(m).padStart(2,'0') : m) + ':' + String(x).padStart(2,'0'); };
 let tab = 'movie', showId = null, cur = null;
-{ const e = new URLSearchParams(location.search).get('enc'); if (e === 'x264' || e === 'rkmpp') setTimeout(() => { $('#dEnc').value = e; syncSel(); }, 0); }
+{ const e = new URLSearchParams(location.search).get('enc'); if (e === 'auto' || e === 'x264' || e === 'rkmpp') setTimeout(() => { $('#dEnc').value = e; syncSel(); }, 0); }
 
 // ---------------- catalogue
 function card(it) {
