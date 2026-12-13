@@ -378,3 +378,6 @@ kodi-mediacenter repo). They showed unpaced sessions running at ~18x real time: 
   tab's id; "Duplicate tab" copies it.
 - Restarting kodi-stream ends live sessions without telling the player (it freezes). A fifth session ends
   the oldest ("another device started a stream").
+- **Closing a tab stops its stream** (BUILD `stopclose-1`): `pagehide` sends `/api/stop` by beacon. Before,
+  closed tabs left sessions encoding (at 3x) until `session_idle_s` (30 min). A page restored from the
+  back/forward cache reloads.

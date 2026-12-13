@@ -949,7 +949,15 @@ document.addEventListener('keydown', e => {
   moveFocus(dir); e.preventDefault();
 }, true);
 video.onended = () => { saveProgress(); };
-window.addEventListener('pagehide', () => { if ($('#player').classList.contains('on')) saveProgress(true); });
+// Tab closed / navigated away: save the position AND stop this tab's stream, else the box keeps
+// encoding for nobody until session_idle_s (30 min). A page restored from the back/forward cache
+// lost its stream that way, so it reloads (2026-12-13).
+window.addEventListener('pagehide', () => {
+  if (!$('#player').classList.contains('on')) return;
+  saveProgress(true);
+  if (navigator.sendBeacon) navigator.sendBeacon('/api/stop', new Blob([JSON.stringify({ session: sess && sess.session, client: CLIENT })], {type:'application/json'}));
+});
+window.addEventListener('pageshow', e => { if (e.persisted && $('#player').classList.contains('on')) location.reload(); });
 // device list / phone sign-in only exist behind the VPS login, not on the LAN site
 // behind the Nellika sign-in: account link (auth.nellika.io) with who is signed in
 if (/(^|\.)nellika\.io$/.test(location.hostname)) {
@@ -960,7 +968,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'pertab-1';
+const BUILD = 'stopclose-1';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {
