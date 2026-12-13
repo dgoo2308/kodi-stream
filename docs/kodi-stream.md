@@ -387,3 +387,12 @@ kodi-mediacenter repo). They showed unpaced sessions running at ~18x real time: 
   even when paused, background tabs at least once a minute. Firefox drops the exit POST when the whole
   window/app is closed (tab close and reload do send it). Trade-off: a phone locked > 2 min loses its
   stream and shows "Stopped"; Play resumes at the saved position.
+
+## Kodi first (2026-12-13)
+A 4K 10-bit decode holds ~430 MB of frame buffers (~20 MB × ~22: DPB + `extra_hw_frames 12`). With Kodi playing
+4K and two 4K streams running, Kodi's decoder got no memory (`rkvdec … dma alloc of size 19701760 failed`, Kodi
+rebuilding its decoder every 0.23 s, no picture). Rule: while hw-status shows Kodi playing a film wider than
+2560 px, at most `max_4k_streams_with_kodi_4k` (1) 4K stream runs. New 4K streams beyond that are refused with a
+message; a 3 s watcher stops the newest extra ones ("the TV started a 4K film…"). 1080p streams are not
+affected. Next lever: lower `extra_hw_frames` for the unified chain (needs the tear test, run only when Kodi is
+not playing 4K).
