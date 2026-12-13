@@ -68,6 +68,12 @@ CONFIG = {
     "download_keep_days": 7,
     "download_max_gb": 30,
     "extra_hw_frames": 12,
+    # Kodi first (2026-12-13): a 4K 10-bit decode holds ~430 MB of frame buffers (~20 MB x ~22) and the box
+    # has 3.7 GB. Kodi + two 4K streams left Kodi's decoder without memory (rkvdec "dma alloc failed",
+    # no picture). While Kodi plays 4K, at most this many 4K streams run; the newest ones beyond it are
+    # stopped and new 4K streams are refused. Read from hw_status_json (Kodi's playing size).
+    "kodi_first": True,
+    "max_4k_streams_with_kodi_4k": 1,
     "ffmpeg_x264": "/usr/bin/ffmpeg",  # software libx264 (~1 core @ realtime, 720p)
     # One-process HW chain (2026-12-12): v4l2request decode (8- AND 10-bit) -> RGA3 scale_rkrga ->
     # h264_rkmpp, frames never leave DMA buffers. 0 smear under every load tested (Kodi 4K + 2 extra
@@ -615,6 +621,26 @@ def decoder_device(probe):
     return rk if pick == "rkvdec" else None
 
 
+def is_4k(probe):
+    v = probe.get("video") or {}
+    return int(v.get("width") or 0) > 2560 or int(v.get("height") or 0) > 1600
+
+
+def kodi_playing_4k():
+    """True when Kodi plays a film wider than 2560 px (from hw-status, if it is fresh)."""
+    try:
+        st = json.load(open(CONFIG["hw_status_json"]))
+        if time.time() - float(st.get("time") or 0) > 15:
+            return False
+        k = st.get("kodi") or {}
+        if not k.get("playing"):
+            return False
+        w = int(str(k.get("size") or "0x0").lower().split("x")[0] or 0)
+        return w > 2560
+    except (OSError, ValueError):
+        return False
+
+
 def unified_cmd(path, probe, offset, q, pace=()):
     """Video-only H.264 mpegts on stdout from the unified chain. Single input: audio is muxed
     downstream, as with the other encoders."""
@@ -773,6 +799,7 @@ class SessionManager:
         for d in glob.glob(os.path.join(CONFIG["run_dir"], "*")):
             shutil.rmtree(d, ignore_errors=True)
         threading.Thread(target=self._reaper, daemon=True).start()
+        threading.Thread(target=self._kodi_first, daemon=True).start()
 
     def _end(self, sid, reason):
         s = self.sessions.pop(sid, None)
@@ -809,6 +836,13 @@ class SessionManager:
                 rel = os.path.relpath(path, CONFIG["media_root"])
                 return {"mode": "direct", "url": "/api/direct/%s/%s" % (kind, ident), "offset": 0,
                         "duration": probe["duration"], "title": meta["title"], "path": rel}
+            if CONFIG.get("kodi_first") and is_4k(probe) and kodi_playing_4k():
+                n4k = sum(1 for x in self.sessions.values() if is_4k(x.probe))
+                if n4k >= int(CONFIG["max_4k_streams_with_kodi_4k"]):
+                    log("refused 4K stream %r: Kodi is playing 4K, %d 4K stream(s) running" % (meta.get("title"), n4k))
+                    raise RuntimeError("The TV is playing a 4K film. While it plays, only %d 4K stream can run "
+                                       "(video memory). Try a 1080p title or again after the film."
+                                       % int(CONFIG["max_4k_streams_with_kodi_4k"]))
             while len(self.sessions) >= max(1, int(CONFIG["max_sessions"])):
                 sid = min(self.sessions, key=lambda k: self.sessions[k].last_seen)
                 self._end(sid, "another device started a stream (limit %d at a time)" % CONFIG["max_sessions"])
@@ -821,6 +855,19 @@ class SessionManager:
                 start_subs(s, path)
             self.sessions[s.id] = s
             return s.info()
+
+    def _kodi_first(self):
+        """Every 3 s: when Kodi plays 4K, stop the newest 4K streams beyond max_4k_streams_with_kodi_4k so
+        Kodi's decoder gets its frame buffers (it retries by itself and picks them up within a second)."""
+        while True:
+            time.sleep(3)
+            if not CONFIG.get("kodi_first") or not kodi_playing_4k():
+                continue
+            with self.lock:
+                four = sorted((x for x in self.sessions.values() if is_4k(x.probe)), key=lambda x: x.started)
+                for x in four[int(CONFIG["max_4k_streams_with_kodi_4k"]):]:
+                    self._end(x.id, "the TV started a 4K film; this 4K stream was stopped to free video memory "
+                                    "for it (Kodi first). A 1080p title still works")
 
     def _reaper(self):
         while True:
