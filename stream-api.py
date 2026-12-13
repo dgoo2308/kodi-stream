@@ -55,7 +55,7 @@ CONFIG = {
     "pace_realtime": False,
     # parallel streams (one per device): beyond this the device that has been quiet longest is stopped;
     # a stream nobody polled for session_idle_s (tab closed, phone put away) is stopped as well
-    "max_sessions": 2,
+    "max_sessions": 4,
     # Nellika sign-in passes X-Auth-User. The owner (and the LAN site, which has no sign-in) uses Kodi's own
     # resume points / watched marks; everyone else keeps their own here, so they never move Kodi's.
     "owner_user": "danny",
