@@ -68,6 +68,10 @@ CONFIG = {
     "download_keep_days": 7,
     "download_max_gb": 30,
     "extra_hw_frames": 12,
+    # unified chain (v4l2 decode -> RGA3 -> h264_rkmpp in one process): 4 spare frames give bit-identical
+    # output to 12 (750/750 frames, 0 differing, Kodi 4K + a stream running, 2026-12-13) and save ~150 MB of
+    # decoder memory per 4K stream. The two-process chain keeps extra_hw_frames (tore with fewer, 2026-09-12).
+    "extra_hw_frames_unified": 4,
     # Kodi first (2026-12-13): a 4K 10-bit decode holds ~430 MB of frame buffers (~20 MB x ~22) and the box
     # has 3.7 GB. Kodi + two 4K streams left Kodi's decoder without memory (rkvdec "dma alloc failed",
     # no picture). While Kodi plays 4K, at most this many 4K streams run; the newest ones beyond it are
@@ -652,7 +656,7 @@ def unified_cmd(path, probe, offset, q, pace=()):
             "-init_hw_device", "rkmpp=rk", "-filter_hw_device", "rk",
             "-hwaccel", "v4l2request", *(["-hwaccel_device", dev] if dev else []),
             "-hwaccel_output_format", "drm_prime",
-            "-extra_hw_frames", str(CONFIG["extra_hw_frames"]),
+            "-extra_hw_frames", str(CONFIG["extra_hw_frames_unified"]),
             *ss, "-i", path, "-map", "0:%d" % v["index"], "-an", "-sn",
             "-vf", "scale_rkrga=w=%d:h=%d:format=nv12:force_original_aspect_ratio=0" % (ow, oh),
             "-c:v", "h264_rkmpp", "-b:v", q[2], "-g", str(int(round(fps * 2))), "-profile:v", "high",
