@@ -394,5 +394,19 @@ A 4K 10-bit decode holds ~430 MB of frame buffers (~20 MB × ~22: DPB + `extra_h
 rebuilding its decoder every 0.23 s, no picture). Rule: while hw-status shows Kodi playing a film wider than
 2560 px, at most `max_4k_streams_with_kodi_4k` (1) 4K stream runs. New 4K streams beyond that are refused with a
 message; a 3 s watcher stops the newest extra ones ("the TV started a 4K film…"). 1080p streams are not
-affected. Next lever: lower `extra_hw_frames` for the unified chain (needs the tear test, run only when Kodi is
-not playing 4K).
+affected.
+
+**Later the same day: the limit is 2.** Two other things had taken the memory (the GitHub mirror backup ran at
+boot and held 1.3 GB in `git`; the Outline mirror app held ~420 MB; both fixed on the box). Then the unified chain
+went to 4 spare frames (`extra_hw_frames_unified: 4`): 4, 6 and 12 gave bit-identical output (750/750 frames,
+0 differing, median PSNR 41.7 dB vs a software reference, with Kodi 4K + a stream running); a 4K stream now holds
+~250-360 MB instead of ~360-500 MB. The two-process chain keeps `extra_hw_frames 12`. Proven load: Kodi 4K + two 4K
+streams + two 1080p H.264 streams for 15 min, both decoders at ~100 %, CPU ~30 %, 0 kernel/Kodi errors.
+The decoder frames come out of the 1 GB CMA; with rkvdec at 100 % a third 4K stream would not keep up anyway.
+Note: the `rkvdec … dma alloc … failed` lines are preceded by `iova: … already mapped … cannot remap`, i.e. an
+IOMMU address clash in the driver under pressure, not only "out of memory" (open, see the notebook TODO).
+
+**Idle reaper vs. a playing tab (2026-12-13).** In The Grey was stopped as "idle (no player polled it)" while it
+played: the page polled `/api/session` only from its 1 s ticker, which stops when the player layer is not shown and
+is throttled in background tabs, while hls.js kept loading segments. Now every loaded fragment also polls
+(`pollSession()` on `Hls.Events.FRAG_LOADED`, at most every 5 s). Old open tabs need one reload.
