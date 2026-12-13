@@ -77,7 +77,7 @@ CONFIG = {
     # no picture). While Kodi plays 4K, at most this many 4K streams run; the newest ones beyond it are
     # stopped and new 4K streams are refused. Read from hw_status_json (Kodi's playing size).
     "kodi_first": True,
-    "max_4k_streams_with_kodi_4k": 1,
+    "max_4k_streams_with_kodi_4k": 2,   # proven 2026-12-13: Kodi 4K + two 4K + two 1080p streams, 0 errors
     "ffmpeg_x264": "/usr/bin/ffmpeg",  # software libx264 (~1 core @ realtime, 720p)
     # One-process HW chain (2026-12-12): v4l2request decode (8- AND 10-bit) -> RGA3 scale_rkrga ->
     # h264_rkmpp, frames never leave DMA buffers. 0 smear under every load tested (Kodi 4K + 2 extra
