@@ -56,9 +56,9 @@ VPS: deploy nellika-auth first (`~/git/nellika-auth/deploy.sh`), then the vhost 
 See `docs/kodi-stream.md` for the full runbook.
 
 ## Related
-- [kodi-h265-nanopi-t6](https://github.com/dgoo2308/kodi-h265-nanopi-t6) — the NanoPC-T6 (RK3588) Kodi
-  build this streams from: reproducible Kodi master + ffmpeg-rockchip, HEVC 10-bit, mainline 6.19
-  V4L2 decode, VEPU580 encoder. The box's working notebook.
+- [nanopc-t6-kodi](https://github.com/dgoo2308/nanopc-t6-kodi) — the NanoPC-T6 (RK3588) box this streams
+  from: mainline 6.19, V4L2 HW decode, VEPU580 + RGA3 transcoding, rebuild guide, patches, configs and the
+  hardware status page. (Replaces the archived kodi-h265-nanopi-t6.)
 - [nellika-auth](https://github.com/Nellika-Scratch-Pad/nellika-auth) — the Nellika sign-in (auth.nellika.io) this uses.
 - [torrent-adder](https://github.com/dgoo2308/torrent-adder) — companion web app on the same box/tunnel.
 - [kodi-mcp-server](https://github.com/dgoo2308/kodi-mcp-server) — MCP server for Kodi integration.
