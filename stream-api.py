@@ -60,7 +60,7 @@ CONFIG = {
     # resume points / watched marks; everyone else keeps their own here, so they never move Kodi's.
     "owner_user": "danny",
     "progress_db": "/home/pi/kodi-stream-progress.db",
-    "session_idle_s": 300,
+    "session_idle_s": 120,
     # selectable stream/download quality: name -> [max width, video bitrate, audio bitrate]
     "qualities": {"720p": [1280, "2500k", "128k"], "540p": [960, "1200k", "96k"], "360p": [640, "600k", "64k"]},
     "default_quality": "720p",
@@ -824,7 +824,7 @@ class SessionManager:
 
     def _reaper(self):
         while True:
-            time.sleep(60)
+            time.sleep(15)   # so an idle stream ends ~session_idle_s after its last poll, not up to a minute later
             with self.lock:
                 cutoff = time.time() - CONFIG["session_idle_s"]
                 for sid in [k for k, v in self.sessions.items() if v.last_seen < cutoff]:

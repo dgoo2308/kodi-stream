@@ -383,5 +383,7 @@ kodi-mediacenter repo). They showed unpaced sessions running at ~18x real time: 
   back/forward cache reloads.
   Firefox sent nothing with sendBeacon (switched off by privacy settings/extensions), so the exit POSTs use
   `fetch(..., {keepalive: true})` first (`postOnExit`, BUILD `stopclose-2`), and `session_idle_s` went
-  1800 → 300 as the safety net: an open page polls `/api/session` every 5 s even when paused. Trade-off: a
-  phone locked > 5 min loses its stream and shows "Stopped"; Play resumes at the saved position.
+  1800 → 300 → **120** (reaper every 15 s) as the safety net: an open page polls `/api/session` every 5 s
+  even when paused, background tabs at least once a minute. Firefox drops the exit POST when the whole
+  window/app is closed (tab close and reload do send it). Trade-off: a phone locked > 2 min loses its
+  stream and shows "Stopped"; Play resumes at the saved position.
