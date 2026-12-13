@@ -427,11 +427,13 @@ window.addEventListener('popstate', () => {
 const video = $('#video'); let hls = null, offset = 0, duration = 0, mode = '', ticker = null, lastSave = 0, sess = null, sessAt = 0;
 function absPos() { return offset + (video.currentTime || 0); }
 // every browser has its own stream on the box (several devices can watch at once): this id ties
-// play / stop / polling to this device's stream only
+// play / stop / polling to this tab's stream only. Per TAB (sessionStorage), not per browser: one
+// browser can watch several titles in several tabs; a reload keeps the tab's id, so a seek or a new
+// title in the same tab still replaces that tab's stream (2026-12-13).
 const CLIENT = (() => {
   let c = '';
-  try { c = localStorage.getItem('ks.client') || ''; } catch (e) {}
-  if (!c) { c = Math.random().toString(36).slice(2) + Date.now().toString(36); try { localStorage.setItem('ks.client', c); } catch (e) {} }
+  try { c = sessionStorage.getItem('ks.client') || ''; } catch (e) {}
+  if (!c) { c = Math.random().toString(36).slice(2) + Date.now().toString(36); try { sessionStorage.setItem('ks.client', c); } catch (e) {} }
   return c;
 })();
 let sessEnded = false;
@@ -958,7 +960,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'hwenc-1';
+const BUILD = 'pertab-1';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {
