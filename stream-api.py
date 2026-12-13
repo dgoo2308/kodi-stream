@@ -74,6 +74,14 @@ CONFIG = {
     # decoders, 2 sessions at once); see kodi-mediacenter docs/nv15-bridge-unified-ffmpeg-2026-12-12.md.
     # Needs rga3.ko (/dev/rga). Sources it can't take (XviD, VC-1, 4:2:2, ...) fall back to x264.
     "ffmpeg_unified": "/opt/ffmpeg-unified/bin/ffmpeg",
+    # H.264 decode steering (unified chain): ffmpeg's v4l2request auto-detect always takes the
+    # single-core VPU121 for H.264. When VPU121 already has a session (a stream or Kodi), decode
+    # on rkvdec instead (also H.264-capable, ~7x real time vs ~1.4x on a shared VPU121), unless
+    # rkvdec itself is busier than steer_rkvdec_max_busy %. Needs the -hwaccel_device patch in
+    # /opt/ffmpeg-unified (libavutil hwcontext_v4l2request, 2026-12-13). Load from hw-status.
+    "steer_h264": True,
+    "steer_rkvdec_max_busy": 70,
+    "hw_status_json": "/run/hw-status/status.json",
     "unified_codecs": ["h264", "hevc"],
     "unified_pix_fmts": ["yuv420p", "yuvj420p", "nv12", "yuv420p10le", "p010le"],
     "default_encoder": "auto",         # "auto" (unified HW chain when the source fits, else x264) | "x264" | "rkmpp"
@@ -556,15 +564,64 @@ def effective_encoder(enc, mode, probe):
     return "x264"
 
 
+_RECENT_DEC = []   # (time, "rkvdec"|"vpu121") picks not yet visible in hw-status
+
+
+def media_node(model):
+    """/dev/mediaN whose driver model is `model` (e.g. "rkvdec"), or None."""
+    base = "/sys/bus/media/devices"
+    try:
+        for n in sorted(os.listdir(base)):
+            try:
+                if open(os.path.join(base, n, "model")).read().strip() == model:
+                    return "/dev/" + n
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return None
+
+
+def decoder_device(probe):
+    """-hwaccel_device for the unified chain: rkvdec for H.264 when VPU121 is in use, else None
+    (auto-detect). Logged per session."""
+    v = probe.get("video") or {}
+    if v.get("codec_name") != "h264" or not CONFIG.get("steer_h264"):
+        return None
+    rk = media_node("rkvdec")
+    if not rk:
+        return None
+    vpu_sessions, rk_busy = 0, 0.0
+    try:
+        st = json.load(open(CONFIG["hw_status_json"]))
+        if time.time() - float(st.get("time") or 0) < 15:
+            for b in st.get("blocks", []):
+                if b.get("id") == "vpu121dec":
+                    vpu_sessions = int(b.get("sessions") or 0)
+                elif b.get("id") == "rkvdec":
+                    rk_busy = float(b.get("busy") or 0)
+    except (OSError, ValueError):
+        pass
+    now = time.time()
+    _RECENT_DEC[:] = [(t, d) for t, d in _RECENT_DEC if now - t < 15]
+    vpu_sessions += sum(1 for _, d in _RECENT_DEC if d == "vpu121")
+    pick = "rkvdec" if vpu_sessions >= 1 and rk_busy < float(CONFIG["steer_rkvdec_max_busy"]) else "vpu121"
+    _RECENT_DEC.append((now, pick))
+    log("h264 decode -> %s (VPU121 sessions %d, rkvdec busy %.0f%%)" % (pick, vpu_sessions, rk_busy))
+    return rk if pick == "rkvdec" else None
+
+
 def unified_cmd(path, probe, offset, q, pace=()):
     """Video-only H.264 mpegts on stdout from the unified chain. Single input: audio is muxed
     downstream, as with the other encoders."""
     v = probe["video"]
+    dev = decoder_device(probe)
     ow, oh, fps = video_geometry(v, q[1])
     ss = ["-ss", "%.3f" % offset] if offset > 0 else []
     return [CONFIG["ffmpeg_unified"], "-nostdin", "-hide_banner", "-loglevel", "warning", *pace,
             "-init_hw_device", "rkmpp=rk", "-filter_hw_device", "rk",
-            "-hwaccel", "v4l2request", "-hwaccel_output_format", "drm_prime",
+            "-hwaccel", "v4l2request", *(["-hwaccel_device", dev] if dev else []),
+            "-hwaccel_output_format", "drm_prime",
             "-extra_hw_frames", str(CONFIG["extra_hw_frames"]),
             *ss, "-i", path, "-map", "0:%d" % v["index"], "-an", "-sn",
             "-vf", "scale_rkrga=w=%d:h=%d:format=nv12:force_original_aspect_ratio=0" % (ow, oh),
