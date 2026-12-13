@@ -546,10 +546,17 @@ function tick() {
     ? (sess.complete ? ' · box: done' : ` · box: +${fmt(Math.max(0, sess.produced - pos))}`) : '';
   $('#buf').textContent = `buffered ${fmt(bufferedAhead())}${made}`;
 }
-function saveProgress(beacon) {
-  lastSave = Date.now(); const body = JSON.stringify({ type: cur.type, id: cur.id, position: absPos(), duration });
-  if (beacon && navigator.sendBeacon) navigator.sendBeacon('/api/progress', new Blob([body], {type:'application/json'}));
-  else fetch('/api/progress', { method:'POST', headers:{'Content-Type':'application/json'}, body });
+// POST that survives the page closing: fetch keepalive (works in Firefox even when sendBeacon is
+// switched off by privacy settings/extensions), sendBeacon only as a fallback.
+function postOnExit(url, obj) {
+  const body = JSON.stringify(obj);
+  try { fetch(url, { method:'POST', keepalive:true, headers:{'Content-Type':'application/json'}, body }).catch(() => {}); return; } catch (e) {}
+  if (navigator.sendBeacon) navigator.sendBeacon(url, new Blob([body], {type:'application/json'}));
+}
+function saveProgress(onExit) {
+  lastSave = Date.now(); const obj = { type: cur.type, id: cur.id, position: absPos(), duration };
+  if (onExit) postOnExit('/api/progress', obj);
+  else fetch('/api/progress', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(obj) });
 }
 async function seekTo(t, restart) {
   t = Math.max(0, Math.min(duration - 5, t));
@@ -955,7 +962,7 @@ video.onended = () => { saveProgress(); };
 window.addEventListener('pagehide', () => {
   if (!$('#player').classList.contains('on')) return;
   saveProgress(true);
-  if (navigator.sendBeacon) navigator.sendBeacon('/api/stop', new Blob([JSON.stringify({ session: sess && sess.session, client: CLIENT })], {type:'application/json'}));
+  postOnExit('/api/stop', { session: sess && sess.session, client: CLIENT });
 });
 window.addEventListener('pageshow', e => { if (e.persisted && $('#player').classList.contains('on')) location.reload(); });
 // device list / phone sign-in only exist behind the VPS login, not on the LAN site
@@ -968,7 +975,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'stopclose-1';
+const BUILD = 'stopclose-2';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {

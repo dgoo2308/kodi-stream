@@ -381,3 +381,7 @@ kodi-mediacenter repo). They showed unpaced sessions running at ~18x real time: 
 - **Closing a tab stops its stream** (BUILD `stopclose-1`): `pagehide` sends `/api/stop` by beacon. Before,
   closed tabs left sessions encoding (at 3x) until `session_idle_s` (30 min). A page restored from the
   back/forward cache reloads.
+  Firefox sent nothing with sendBeacon (switched off by privacy settings/extensions), so the exit POSTs use
+  `fetch(..., {keepalive: true})` first (`postOnExit`, BUILD `stopclose-2`), and `session_idle_s` went
+  1800 → 300 as the safety net: an open page polls `/api/session` every 5 s even when paused. Trade-off: a
+  phone locked > 5 min loses its stream and shows "Stopped"; Play resumes at the saved position.
