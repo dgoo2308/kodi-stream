@@ -4,7 +4,7 @@
 Design: docs/plan-hls-streaming-service-2026-09-12.md
 - catalogue: read-only sqlite on Kodi's MyVideos DB
 - ONE session at a time: an ffmpeg pair (mainline decode -> raw NV12 pipe -> ffmpeg-rockchip
-  h264_rkmpp encode + HLS mux), paced at real time, rolling window on the NVMe
+  h264_rkmpp encode + HLS mux), paced at 3x real time, rolling window on the NVMe
 - direct play for sources that already fit (nginx serves the file via X-Accel-Redirect)
 - resume position shared with Kodi (JSON-RPC when Kodi runs, bookmark table otherwise)
 Standard library only, like /opt/torrent-api.
@@ -47,8 +47,11 @@ CONFIG = {
     # Sessions are EVENT playlists that keep every segment until stop, so pause never loses
     # anything and a slow client can buffer ahead. pace_readrate: 0 = encode as fast as the box
     # can (cleanest decode, Nice/CPUWeight keep Kodi first), N = -readrate N. None falls back to
-    # the old pace_realtime flag (True = 1x).
-    "pace_readrate": None,
+    # the old pace_realtime flag (True = 1x). 3x (2026-12-13): unpaced sessions ran ~18x and kept
+    # rkvdec/VEPU580 near 100 % and the audio muxer at ~110 % CPU; 3x still buffers 30 s every 10 s.
+    # pace_initial_burst: seconds of content read unpaced at the start (fast first segments).
+    "pace_readrate": 3,
+    "pace_initial_burst": 20,
     "pace_realtime": False,
     # parallel streams (one per device): beyond this the device that has been quiet longest is stopped;
     # a stream nobody polled for session_idle_s (tab closed, phone put away) is stopped as well
@@ -449,7 +452,19 @@ def pace_args():
     r = float(r or 0)
     if r <= 0:
         return []
-    return ["-re"] if r == 1 else ["-readrate", "%g" % r]
+    burst = float(CONFIG.get("pace_initial_burst") or 0)
+    return ["-readrate", "%g" % r] + (["-readrate_initial_burst", "%g" % burst] if burst > 0 else [])
+
+
+def audio_args(probe, audio_idx, bitrate):
+    """Audio codec args: copy stereo/mono AAC as is (browsers play it; no decode + encode), else
+    decode, downmix to stereo and encode AAC. [] when there is no audio."""
+    if audio_idx is None:
+        return []
+    a = next((a for a in probe["audio"] if a["index"] == int(audio_idx)), None)
+    if a and a.get("codec") == "aac" and 0 < int(a.get("channels") or 0) <= 2:
+        return ["-c:a", "copy"]
+    return ["-c:a", "aac", "-b:a", bitrate, "-ac", "2"]
 
 
 def video_geometry(v, max_w):
@@ -845,7 +860,7 @@ class SessionManager:
                     # -shortest ends the segment when the 4s video (copy) ends
                     a_in = ["-ss", "%.3f" % t0, "-t", "%.3f" % (seglen + 0.3), "-i", path] if s.audio_idx is not None else []
                     a_map = ["-map", "1:%d" % s.audio_idx] if s.audio_idx is not None else []
-                    a_c = ["-c:a", "aac", "-b:a", s.q[3], "-ac", "2", "-shortest"] if s.audio_idx is not None else []
+                    a_c = audio_args(s.probe, s.audio_idx, s.q[3]) + (["-shortest"] if s.audio_idx is not None else [])
                     mux = [CONFIG["ffmpeg_decode"], "-nostdin", "-hide_banner", "-loglevel", "warning",
                            "-i", vts, *a_in, "-map", "0:v:0", *a_map, "-c:v", "copy", *a_c,
                            "-muxpreload", "0", "-muxdelay", "0", "-output_ts_offset", "%.3f" % (seg * SEG),
@@ -895,7 +910,7 @@ class SessionManager:
                "-hls_playlist_type", "event", "-hls_flags", "independent_segments", "-hls_segment_type", "mpegts",
                "-master_pl_name", "master.m3u8", "-var_stream_map", var_map,
                "-hls_segment_filename", "seg_%v_%05d.ts", "stream_%v.m3u8"]
-        audio = ["-c:a", "aac", "-b:a", s.q[3], "-ac", "2"] if s.audio_idx is not None else []
+        audio = audio_args(s.probe, s.audio_idx, s.q[3])
         if s.mode == "remux":
             cmd = [CONFIG["ffmpeg_encode"], "-nostdin", "-hide_banner", "-loglevel", "warning", *pace, *ss,
                    "-i", path, "-map", "0:%d" % v["index"], *[m.replace("1:", "0:") for m in maps],
@@ -1149,7 +1164,7 @@ class DownloadManager:
                 maps += ["-map", "%d:%d" % (src, int(sub_sel))]
         mux = [*nice, CONFIG["ffmpeg_decode"], "-nostdin", "-hide_banner", "-loglevel", "warning",
                "-progress", "pipe:1", "-nostats", "-fflags", "+genpts", *inputs, *maps, "-c:v", "copy",
-               *(["-c:a", "aac", "-b:a", q[3], "-ac", "2"] if audio_idx is not None else []),
+               *audio_args(probe, audio_idx, q[3]),
                *(["-c:s", "mov_text"] if sub_sel else []),
                "-movflags", "+faststart", "-f", "mp4", "-y", tmp]
         with self.lock:
