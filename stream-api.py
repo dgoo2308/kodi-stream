@@ -411,6 +411,7 @@ def ffprobe(path):
         "bit_rate": int(fmt.get("bit_rate") or 0),
         "video": video[0] if video else None,
         "audio": [{"index": s["index"], "codec": s.get("codec_name"), "channels": s.get("channels"),
+                   "bit_rate": int(s["bit_rate"]) if str(s.get("bit_rate") or "").isdigit() else 0,
                    "lang": s.get("tags", {}).get("language", ""), "title": s.get("tags", {}).get("title", "")}
                   for s in audio],
         "subs": [{"index": s["index"], "codec": s.get("codec_name"),
@@ -466,11 +467,14 @@ def pace_args():
 
 def audio_args(probe, audio_idx, bitrate):
     """Audio codec args: copy stereo/mono AAC as is (browsers play it; no decode + encode), else
-    decode, downmix to stereo and encode AAC. [] when there is no audio."""
+    decode, downmix to stereo and encode AAC. [] when there is no audio.
+    Copy only when the source states the audio bitrate: the HLS muxer sums stream bitrates for the
+    master playlist and the piped video has none, so a copied stream without one (AAC in MKV) gives a
+    master.m3u8 with no variant -> hls.js networkError (The Fix, 2026-12-13)."""
     if audio_idx is None:
         return []
     a = next((a for a in probe["audio"] if a["index"] == int(audio_idx)), None)
-    if a and a.get("codec") == "aac" and 0 < int(a.get("channels") or 0) <= 2:
+    if a and a.get("codec") == "aac" and 0 < int(a.get("channels") or 0) <= 2 and int(a.get("bit_rate") or 0) > 0:
         return ["-c:a", "copy"]
     return ["-c:a", "aac", "-b:a", bitrate, "-ac", "2"]
 
@@ -694,6 +698,10 @@ class Session:
                 time.sleep(0.1)
             if p.poll() is None:
                 p.kill()
+                try:
+                    p.wait(timeout=2)   # reap it, or it stays a <defunct> zombie (seen 2026-12-13)
+                except subprocess.TimeoutExpired:
+                    pass
         if self.producer is not None:
             self.producer.join(timeout=4)
         for f in ("/dev/shm/kstream_%s.nv12" % self.id, "/dev/shm/kstream_%s.ts" % self.id):
