@@ -512,6 +512,7 @@ function attach(url, at) {
                     maxBufferSize: 200 * 1000 * 1000, enableWorker: true });
     hls.loadSource(url); hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(()=>{}); });
+    hls.on(Hls.Events.FRAG_LOADED, () => pollSession());
     hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal && !sessEnded) { $('#msg').textContent = 'stream error: ' + d.type; if (d.type === 'networkError') setTimeout(() => hls && hls.startLoad(), 1500); } });
   };
   // wait for the master playlist to exist
@@ -527,20 +528,26 @@ function bufferedAhead() {
   for (let i = 0; i < b.length; i++) if (b.start(i) <= t + 0.5 && t <= b.end(i)) return b.end(i) - t;
   return 0;
 }
+// Tell the box this stream is still watched (it stops streams nobody polls for 2 min). Called by the
+// 1 s ticker AND on every loaded segment: the ticker only runs while the player layer is shown and
+// browsers throttle timers in background tabs, but a playing <video> keeps loading segments
+// (In The Grey was stopped as "idle" while it played, 2026-12-13).
+function pollSession() {
+  if (mode === 'direct' || !sess || !sess.session || Date.now() - sessAt <= 5000) return;
+  sessAt = Date.now();
+  const id = sess.session;
+  api('/session?id=' + id).then(s => {
+    if (!sess || sess.session !== id) return;
+    if (s.session === id) sess = s;
+    else if (s.ended && !sessEnded) streamEnded(s.ended);   // e.g. another device took the slot
+  }).catch(() => {});
+}
 function tick() {
   if (!$('#player').classList.contains('on')) return;
   const pos = absPos(); $('#tcur').textContent = fmt(pos);
   if (duration && !$('#seek').dragging) $('#seek').value = Math.round(1000 * pos / duration);
   if (Date.now() - lastSave > 30000 && !video.paused) saveProgress();
-  if (mode !== 'direct' && sess && sess.session && Date.now() - sessAt > 5000) {
-    sessAt = Date.now();
-    const id = sess.session;
-    api('/session?id=' + id).then(s => {
-      if (!sess || sess.session !== id) return;
-      if (s.session === id) sess = s;
-      else if (s.ended && !sessEnded) streamEnded(s.ended);   // e.g. another device took the slot
-    }).catch(() => {});
-  }
+  pollSession();
   // how far ahead this device has buffered, and how far the box has encoded
   const made = mode !== 'direct' && sess && sess.produced != null
     ? (sess.complete ? ' · box: done' : ` · box: +${fmt(Math.max(0, sess.produced - pos))}`) : '';
