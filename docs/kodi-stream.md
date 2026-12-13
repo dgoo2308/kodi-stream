@@ -353,3 +353,28 @@ and `job["enc"]` records the choice.
 Because sessions and downloads run unpaced (8–12x), each shows as about one core for a short burst.
 `pace_readrate: 2` would spread a live session to about 20% of a core.
 
+
+## Load, pacing, decoder steering, 4 sessions (2026-12-13)
+The kernel side now has busy counters for every block (status page `/status/`, collector `hw-status` in the
+kodi-mediacenter repo). They showed unpaced sessions running at ~18x real time: rkvdec and the VEPU580 at
+~100 %, the RGA3 interrupt threads ~20 % CPU each and the audio muxer ~110 % CPU per 5.1 stream.
+
+- **Pacing 3x** (`pace_readrate 3`, `pace_initial_burst 20` → `-readrate 3 -readrate_initial_burst 20`).
+  48–60 s buffered after 15 s. Unlike September's two-process chain, pacing does NOT tear frames on the
+  unified chain: paced and unpaced 30 s encodes are identical (PSNR vs a SW reference, streak count 0) on
+  Nuts (VPU121 and rkvdec) and You Can See Everything (10-bit HEVC).
+- **Audio copy** (`audio_args()`): stereo/mono AAC is copied (muxer 2 % CPU); everything else is decoded,
+  downmixed and AAC-encoded (5.1: ~6 % of a core at 1x, ~30 % at 3x). Sessions and downloads.
+- **H.264 steering** (`decoder_device()`, `steer_h264`, `steer_rkvdec_max_busy` 70): v4l2request
+  auto-detect always took the single-core VPU121 for H.264. When VPU121 already has a session (from
+  `/run/hw-status/status.json` plus picks of the last 15 s), the unified chain gets
+  `-hwaccel_device <rkvdec media node>`. Needs the libavutil patch in `/opt/ffmpeg-unified`
+  (kodi-mediacenter `docs/patches/ffmpeg-unified-v4l2request-hwaccel-device.patch`). rkvdec H.264 runs
+  7.1x vs 1.4x on a shared VPU121; output identical on clean sections. Logged as `h264 decode -> …`.
+- **`max_sessions` 4** (was 2). Measured with Kodi + 4 streams (3 H.264, 1 10-bit HEVC): rkvdec 54 %,
+  VPU121 81 % (one stream), encoder cores ~25 % each, RGA3 32/19 %, CPU 25 %, 47 °C.
+- **Stream id per browser tab** (`sessionStorage`, BUILD `pertab-1`): "one stream per device" used a
+  per-browser id, so a second tab replaced the first ("replaced on the same device"). A reload keeps the
+  tab's id; "Duplicate tab" copies it.
+- Restarting kodi-stream ends live sessions without telling the player (it freezes). A fifth session ends
+  the oldest ("another device started a stream").
