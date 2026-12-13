@@ -33,9 +33,11 @@ CONFIG = {
     "thumb_cache": "/home/pi/kodi-stream-thumbs", # on-disk cache of fetched remote posters
     "thumb_max_age": 31536000,                   # browser/CDN cache lifetime for thumbs (1 year)
     "thumb_tmdb_size": "w342",                   # downsize TMDB posters from 'original' to this
-    "ffmpeg_decode": "/usr/local/bin/ffmpeg",    # mainline 8.1: v4l2request HW decode
-    "ffprobe": "/usr/local/bin/ffprobe",
-    "ffmpeg_encode": "/opt/ffmpeg-rkmpp/bin/ffmpeg",  # ffmpeg-rockchip: h264_rkmpp + hls
+    # ONE ffmpeg for everything since 2026-12-13 (/opt/ffmpeg-unified: ffmpeg-rockchip 8.1 + LibreELEC v4l2-request/
+    # postproc + libx264; Kodi links the same libs). The keys stay so a path can still be overridden in config.json.
+    "ffmpeg_decode": "/opt/ffmpeg-unified/bin/ffmpeg",   # decode stage of the two-process paths + HLS muxers
+    "ffprobe": "/opt/ffmpeg-unified/bin/ffprobe",
+    "ffmpeg_encode": "/opt/ffmpeg-unified/bin/ffmpeg",   # remux (video copy -> HLS)
     "kodi_rpc": "http://127.0.0.1:8080/jsonrpc",
     "kodi_user": "kodi",
     "kodi_pass": "kodi",
@@ -78,7 +80,7 @@ CONFIG = {
     # stopped and new 4K streams are refused. Read from hw_status_json (Kodi's playing size).
     "kodi_first": True,
     "max_4k_streams_with_kodi_4k": 2,   # proven 2026-12-13: Kodi 4K + two 4K + two 1080p streams, 0 errors
-    "ffmpeg_x264": "/usr/bin/ffmpeg",  # software libx264 (~1 core @ realtime, 720p)
+    "ffmpeg_x264": "/opt/ffmpeg-unified/bin/ffmpeg",  # software libx264 (~1 core @ realtime, 720p)
     # One-process HW chain (2026-12-12): v4l2request decode (8- AND 10-bit) -> RGA3 scale_rkrga ->
     # h264_rkmpp, frames never leave DMA buffers. 0 smear under every load tested (Kodi 4K + 2 extra
     # decoders, 2 sessions at once); see kodi-mediacenter docs/nv15-bridge-unified-ffmpeg-2026-12-12.md.

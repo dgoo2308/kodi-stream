@@ -29,7 +29,7 @@ untouched. Logout: `/_logout`.
 | source | mode | who does the work |
 |---|---|---|
 | H.264 ≤1280w ≤3.5 Mbps 8-bit + AAC in MP4/MOV, no subtitle chosen | `direct` | nginx serves the file (range requests) |
-| same class but MKV / non-AAC audio / subtitle chosen | `remux` | ffmpeg-rkmpp `-c:v copy`, audio→AAC, HLS |
+| same class but MKV / non-AAC audio / subtitle chosen | `remux` | `-c:v copy`, audio→AAC, HLS |
 | H.264/HEVC 8- or 10-bit 4:2:0 (encoder `auto`, the default since 2026-12-12) | `transcode-hw`, enc `unified` | ONE `/opt/ffmpeg-unified` process: v4l2request decode → RGA3 `scale_rkrga` → `h264_rkmpp` → mpegts pipe → mainline mux + AAC |
 | other 8-bit HW codecs (VP9/VP8/MPEG-2/AV1), or encoder `x264` chosen | `transcode-hw`, enc `x264` | mainline ffmpeg v4l2request decode → NV12 pipe → libx264 |
 | XviD / VC-1 / anything else | `transcode-sw`, enc `x264` | mainline ffmpeg SW decode (8 thr) → same pipe (refused if MemAvailable < 800 MB) |
@@ -143,7 +143,8 @@ must reach system RAM as 8-bit to feed the encoder — `hwdownload` of NV15 fail
 the mainline v4l2 ffmpeg (tried nv12, p010le, raw). So 10-bit streams decode in software.
 - **The split to bridge:** decode runs in **mainline ffmpeg** (v4l2request, has the NV15 V4L2 path but
   cannot download/convert it here); the **NV15→NV12 resize/convert (RGA / `*_rkrga` filters) lives in
-  ffmpeg-rockchip** (`/opt/ffmpeg-rkmpp`, our encoder build). The two are separate binaries joined by a
+  ffmpeg-rockchip** (`/opt/ffmpeg-rkmpp`, our encoder build; history: bridged by the unified build 2026-12-12, which
+  became the box's ONLY ffmpeg on 2026-12-13, see below). The two are separate binaries joined by a
   RAM pipe, and NV15 cannot make that trip. (Danny's note to verify: "NV15 resizing is in the v4l2
   mainline ffmpeg and not in our encoder ffmpeg" — confirm which build actually has a working NV15
   scale before building on it.)
@@ -410,3 +411,10 @@ IOMMU address clash in the driver under pressure, not only "out of memory" (open
 played: the page polled `/api/session` only from its 1 s ticker, which stops when the player layer is not shown and
 is throttled in background tabs, while hls.js kept loading segments. Now every loaded fragment also polls
 (`pollSession()` on `Hls.Events.FRAG_LOADED`, at most every 5 s). Old open tabs need one reload.
+
+## One ffmpeg (2026-12-13)
+Every ffmpeg/ffprobe the app starts is `/opt/ffmpeg-unified` (ffmpeg-rockchip 8.1 + LibreELEC v4l2-request/postproc
++ libx264; Kodi links the same libraries). The CONFIG keys `ffmpeg_decode`, `ffprobe`, `ffmpeg_encode`, `ffmpeg_x264`,
+`ffmpeg_unified` still exist so one can be overridden in `config.json`, but all point there. Tested after the switch:
+HW transcode 4K HEVC→720p and 1080p H.264→720p, x264 (XviD), remux. Build recipe: kodi-mediacenter
+`docs/REPRODUCE-6.19-stack.md` section 3.
