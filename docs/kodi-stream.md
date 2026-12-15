@@ -200,6 +200,10 @@ browse grids are cache hits and flaky fanart posters get another chance. Persist
 posters fill in on a later request/restart. Cache: `/home/pi/kodi-stream-thumbs` (purge = empty it).
 Open item: box↔assets.fanart.tv is intermittently slow (route/OVH); not blocking (retries + cache).
 
+**2026-12-15:** posters of new titles stayed blank because fanart.tv gave 1-10 KB/s. `ensure_thumb()` now first
+copies Kodi's own cached artwork (`Textures*.db` -> `userdata/Thumbnails`), and only then downloads; if a full
+fanart.tv image fails it takes the small `/preview/` version. A preview stays in the cache until purged.
+
 ## Downloads + weak-link playback (2026-10-31)
 - **Pause jump fixed**: EVENT playlists (see "How it plays"); hls.js `startPosition 0`, no live-latency
   chasing, `maxBufferLength 120`; Safari native starts the EVENT playlist at 0 on `loadedmetadata`.

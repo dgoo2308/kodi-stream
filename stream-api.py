@@ -28,6 +28,8 @@ CONFIG = {
     "bind": "127.0.0.1",
     "port": 8090,
     "db_glob": "/home/pi/.kodi/userdata/Database/MyVideos*.db",
+    "textures_glob": "/home/pi/.kodi/userdata/Database/Textures*.db",  # Kodi's artwork cache index
+    "kodi_thumbs": "/home/pi/.kodi/userdata/Thumbnails",               # ... and its files
     "run_dir": "/home/pi/kodi-stream-run",
     "media_root": "/var/media/lacie/Media",      # nginx internal alias /media/ -> this
     "thumb_cache": "/home/pi/kodi-stream-thumbs", # on-disk cache of fetched remote posters
@@ -359,10 +361,55 @@ def _thumb_ctype(ext):
     return {".png": "image/png", ".webp": "image/webp", ".gif": "image/gif"}.get(ext, "image/jpeg")
 
 
+def kodi_cached_art(url):
+    """Path of Kodi's own cached copy of an art URL, or None. Kodi has usually fetched the
+    poster already, which saves a download from hosts that are slow from the box (fanart.tv)."""
+    try:
+        dbs = glob.glob(CONFIG["textures_glob"])
+        if not dbs:
+            return None
+        newest = max(dbs, key=lambda p: int(re.search(r"(\d+)\.db$", p).group(1)))
+        con = sqlite3.connect("file:%s?mode=ro" % newest, uri=True, timeout=2)
+        try:
+            r = con.execute("SELECT cachedurl FROM texture WHERE url=?", (url,)).fetchone()
+        finally:
+            con.close()
+        if r and r[0]:
+            path = os.path.join(CONFIG["kodi_thumbs"], r[0])
+            if os.path.isfile(path) and os.path.getsize(path) > 0:
+                return path
+    except Exception as e:
+        log("kodi art lookup %s failed: %r" % (url[:80], e))
+    return None
+
+
+def _fetch_image(url):
+    """Download an image; return (bytes, content_type), or None if it is not an image."""
+    req = urllib.request.Request(url, headers={"User-Agent": "kodi-stream/1.0"})
+    with urllib.request.urlopen(req, timeout=6) as r:
+        ct = r.headers.get("Content-Type", "")
+        if not ct.startswith("image/"):
+            return None
+        # bounded read: some hosts (fanart.tv) trickle from the box; a total deadline
+        # makes a stalled fetch fail fast instead of hanging nginx into a 504.
+        deadline = time.time() + 15
+        buf = bytearray()
+        while len(buf) < 8 * 1024 * 1024:
+            if time.time() > deadline:
+                raise TimeoutError("thumb fetch budget exceeded")
+            chunk = r.read(65536)
+            if not chunk:
+                break
+            buf += chunk
+        return bytes(buf), ct.split(";")[0]
+
+
 def ensure_thumb(url):
-    """Cache a poster (remote URL or local file) on disk once; return (cache_path,
-    content_type) or None. TMDB originals are downsized; local files must sit under the
-    media root. Everything ends up in one cache dir so nginx serves it uniformly."""
+    """Cache a poster on disk once; return (cache_path, content_type) or None. Sources in order:
+    Kodi's own artwork cache, then the remote URL (TMDB originals downsized, fanart.tv falling
+    back to its small preview) or a local file, which must sit under the media root.
+    Everything ends up in one cache dir so nginx serves it uniformly."""
+    art = url
     remote = url.startswith("http")
     if remote:
         url = re.sub(r"/t/p/(original|w\d+)/", "/t/p/%s/" % CONFIG["thumb_tmdb_size"], url)
@@ -373,26 +420,23 @@ def ensure_thumb(url):
     ctype = _thumb_ctype(ext)
     if os.path.exists(path) and os.path.getsize(path) > 0:
         return path, ctype
-    tmp = path + ".tmp"
-    if remote:
-        req = urllib.request.Request(url, headers={"User-Agent": "kodi-stream/1.0"})
-        with urllib.request.urlopen(req, timeout=6) as r:
-            ct = r.headers.get("Content-Type", "")
-            if not ct.startswith("image/"):
-                return None
-            # bounded read: some hosts (fanart.tv) trickle from the box; a total deadline
-            # makes a stalled fetch fail fast instead of hanging nginx into a 504.
-            deadline = time.time() + 15
-            buf = bytearray()
-            while len(buf) < 8 * 1024 * 1024:
-                if time.time() > deadline:
-                    raise TimeoutError("thumb fetch budget exceeded")
-                chunk = r.read(65536)
-                if not chunk:
-                    break
-                buf += chunk
-            data = bytes(buf)
-            ctype = ct.split(";")[0] or ctype
+    # per-thread name: two titles can share one poster URL and be requested at the same time
+    tmp = "%s.%d.tmp" % (path, threading.get_ident())
+    local = kodi_cached_art(art)
+    if local:
+        shutil.copyfile(local, tmp)
+    elif remote:
+        try:
+            got = _fetch_image(url)
+        except Exception as e:
+            small = url.replace("://assets.fanart.tv/fanart/", "://assets.fanart.tv/preview/")
+            if small == url:
+                raise
+            log("thumb %s failed: %r, trying the preview" % (url[:80], e))
+            got = _fetch_image(small)
+        if not got:
+            return None
+        data, ctype = got
         with open(tmp, "wb") as f:
             f.write(data)
     else:
