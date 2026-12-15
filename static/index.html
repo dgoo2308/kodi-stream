@@ -105,7 +105,14 @@
   .dl .job .prog div { height:100%; background:var(--acc); }
   .dl .job button { background:#222; color:var(--fg); border:1px solid #444; border-radius:8px; padding:6px 10px; }
   #detail { position:fixed; inset:auto 0 0 0; background:#181818; border-top:1px solid #333; padding:14px 16px 24px; z-index:6; display:none; }
-  #detail.on { display:block; }
+  #detail.on { display:flow-root; }
+  /* opened title: the large poster beside the text (the grid's small one shows until it has loaded) */
+  .bigpic { aspect-ratio:2/3; width:clamp(90px, min(26vw, 30vh), 220px); object-fit:cover; border-radius:8px;
+            background:#222 center/cover no-repeat; display:block; }
+  .bigpic.ep { aspect-ratio:16/9; width:clamp(130px, min(34vw, 60vh), 360px); }
+  #detail .bigpic { float:left; margin:0 16px 8px 0; }
+  .showhead { display:flex; gap:16px; align-items:flex-end; margin:10px 0 16px; }
+  .showhead b { display:block; color:var(--fg); font-size:20px; margin-bottom:4px; }
   #detail h2 { margin:0 0 6px; font-size:17px; }
   #detail .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
   #detail button, #detail select { background:#222; color:var(--fg); border:1px solid #444; border-radius:8px; padding:8px 12px; font-size:15px; }
@@ -136,6 +143,7 @@
 <main><div id="crumb" style="color:var(--mut);margin:0 0 8px;display:none"></div><div id="grid" class="grid"></div><div id="more"></div></main>
 
 <div id="detail">
+  <img id="dPoster" class="bigpic" alt="" style="display:none">
   <h2 id="dTitle"></h2>
   <div class="info" id="dInfo">…</div>
   <div class="row">
@@ -257,10 +265,21 @@ function leaveShow(fromHistory) {
   if (!fromHistory) dropLayer('show');
   showId = null; load().then(() => focusCard(showKey));
 }
+// large poster of an opened title; hidden when there is none or it fails to load
+function bigPic(img, it) {
+  img.className = 'bigpic' + (it.type === 'episode' ? ' ep' : '');
+  img.style.display = it.poster ? '' : 'none';
+  img.onerror = () => { img.style.display = 'none'; };
+  img.removeAttribute('src');   // never show the previous title's poster meanwhile
+  img.style.backgroundImage = it.poster ? `url("${it.poster}")` : '';
+  if (it.poster) img.src = it.poster.replace('size=small', 'size=large');
+}
 function openShow(s) {
   if (!showId) pushLayer('show');
   showKey = 'show' + s.id;
-  showId = s.id; scrollTo(0, 0); $('#crumb').style.display = 'block'; $('#crumb').innerHTML = `<a href="#" id="back">◀ Shows</a> / ${esc(s.title)}`;
+  showId = s.id; scrollTo(0, 0); $('#crumb').style.display = 'block'; $('#crumb').innerHTML = `<a href="#" id="back">◀ Shows</a> / ${esc(s.title)}` +
+    `<div class="showhead"><img alt=""><div><b>${esc(s.title)}</b>${[s.year, s.genre, s.rating ? '★' + s.rating : ''].filter(Boolean).map(esc).join(' · ')}</div></div>`;
+  bigPic($('#crumb img'), s);
   // back to the show list: land on the show you came from
   $('#back').onclick = e => { e.preventDefault(); leaveShow(); };
   load().then(() => focusCard());
@@ -337,6 +356,7 @@ let lastCard = null;
 async function openItem(it) {
   lastCard = document.activeElement && document.activeElement.classList.contains('card') ? document.activeElement : null;
   cur = { type: it.type, id: it.id, title: it.type === 'episode' ? `${it.show} S${it.season}E${it.episode} · ${it.title}` : it.title };
+  bigPic($('#dPoster'), it);
   $('#dTitle').textContent = cur.title; $('#dInfo').textContent = 'Probing…'; if (!detailOn()) pushLayer('detail');
   $('#detail').classList.add('on');
   $('#dDlMsg').textContent = ''; $('#dOrig').style.display = 'none'; $('#dResume').style.display = 'none';
@@ -982,7 +1002,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'stopclose-2';
+const BUILD = 'posters-1';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {

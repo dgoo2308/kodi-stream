@@ -204,6 +204,10 @@ Open item: box↔assets.fanart.tv is intermittently slow (route/OVH); not blocki
 copies Kodi's own cached artwork (`Textures*.db` -> `userdata/Thumbnails`), and only then downloads; if a full
 fanart.tv image fails it takes the small `/preview/` version. A preview stays in the cache until purged.
 
+**Two sizes:** `/api/thumb/<kind>/<id>?size=small` (360 px wide, browse grid) and `?size=large` (500 px, opened
+movie / show / episode). `sized_thumb()` makes each once with Pillow (`python3-pil`) and caches it beside the source
+as `<sha1>.w360.jpg` / `.w500.jpg`; never upscaled. Without `size` the source image is served. Widths: `thumb_widths`.
+
 ## Downloads + weak-link playback (2026-10-31)
 - **Pause jump fixed**: EVENT playlists (see "How it plays"); hls.js `startPosition 0`, no live-latency
   chasing, `maxBufferLength 120`; Safari native starts the EVENT playlist at 0 on `loadedmetadata`.

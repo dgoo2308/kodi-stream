@@ -24,6 +24,11 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+try:
+    from PIL import Image   # python3-pil; without it posters are served unscaled
+except ImportError:
+    Image = None
+
 CONFIG = {
     "bind": "127.0.0.1",
     "port": 8090,
@@ -34,7 +39,8 @@ CONFIG = {
     "media_root": "/var/media/lacie/Media",      # nginx internal alias /media/ -> this
     "thumb_cache": "/home/pi/kodi-stream-thumbs", # on-disk cache of fetched remote posters
     "thumb_max_age": 31536000,                   # browser/CDN cache lifetime for thumbs (1 year)
-    "thumb_tmdb_size": "w342",                   # downsize TMDB posters from 'original' to this
+    "thumb_tmdb_size": "w500",                   # fetch TMDB posters at this size instead of 'original'
+    "thumb_widths": {"small": 360, "large": 500},  # browse grid / opened title (never upscaled)
     # ONE ffmpeg for everything since 2026-12-13 (/opt/ffmpeg-unified: ffmpeg-rockchip 8.1 + LibreELEC v4l2-request/
     # postproc + libx264; Kodi links the same libs). The keys stay so a path can still be overridden in config.json.
     "ffmpeg_decode": "/opt/ffmpeg-unified/bin/ffmpeg",   # decode stage of the two-process paths + HLS muxers
@@ -348,7 +354,7 @@ def art_url(kind, ident):
 def _proxy_posters(items):
     """Rewrite each row's raw poster URL to the cached /api/thumb endpoint."""
     for it in items:
-        it["poster"] = "/api/thumb/%s/%s" % (it["type"], it["id"]) if it.get("poster") else ""
+        it["poster"] = "/api/thumb/%s/%s?size=small" % (it["type"], it["id"]) if it.get("poster") else ""
     return items
 
 
@@ -402,6 +408,41 @@ def _fetch_image(url):
                 break
             buf += chunk
         return bytes(buf), ct.split(";")[0]
+
+
+_resize_slots = threading.Semaphore(2)   # a first page load asks for 100+ posters: keep the CPU for Kodi
+
+
+def sized_thumb(url, size):
+    """ensure_thumb() scaled to CONFIG["thumb_widths"][size] as JPEG, made once and cached beside
+    the source. Unknown size, no Pillow or an unreadable image: the source image as it is."""
+    width = CONFIG["thumb_widths"].get(size)
+    got = ensure_thumb(url)
+    if not got or not width or Image is None:
+        return got
+    path = "%s.w%d.jpg" % (os.path.splitext(got[0])[0], width)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        return path, "image/jpeg"
+    tmp = "%s.%d.tmp" % (path, threading.get_ident())
+    try:
+        with _resize_slots, Image.open(got[0]) as im:
+            im.draft("RGB", (width, width * im.height // im.width))   # JPEG: decode at reduced size (fast)
+            if im.mode in ("P", "LA", "RGBA"):
+                im = im.convert("RGBA")
+                flat = Image.new("RGB", im.size, (34, 34, 34))        # the tile background
+                flat.paste(im, mask=im.getchannel("A"))
+                im = flat
+            im = im.convert("RGB")
+            if im.width > width:
+                im = im.resize((width, max(1, round(im.height * width / im.width))), Image.LANCZOS)
+            im.save(tmp, "JPEG", quality=82, optimize=True, progressive=True)
+        os.replace(tmp, path)
+        return path, "image/jpeg"
+    except Exception as e:
+        log("thumb resize %s failed: %r" % (url[:80], e))
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        return got
 
 
 def ensure_thumb(url):
@@ -1443,7 +1484,7 @@ def warm_thumbs():
             continue
         for attempt in (1, 2):
             try:
-                if ensure_thumb(raw):
+                if sized_thumb(raw, "small"):
                     cached += 1
                 break
             except Exception:
@@ -1556,7 +1597,7 @@ class Handler(BaseHTTPRequestHandler):
                 got = None
                 if raw:
                     try:
-                        got = ensure_thumb(raw)
+                        got = sized_thumb(raw, q.get("size", [""])[0])
                     except Exception as e:
                         log("thumb %s failed: %r" % (raw[:80], e))
                 if not got:
