@@ -20,7 +20,7 @@ if [[ "$SESSION" != *'"session": null'* && "${FORCE:-}" != 1 ]]; then
   echo "Someone is watching (a restart would end the stream). Re-run later, or FORCE=1 $0"; exit 2
 fi
 
-"${SCP[@]}" stream-api.py static/index.html nginx-kodi-stream.conf nginx-kodi-stream-lan.conf root@127.0.0.1:/root/
+"${SCP[@]}" stream-api.py kodi-artwork.py kodi-artwork.service static/index.html nginx-kodi-stream.conf nginx-kodi-stream-lan.conf root@127.0.0.1:/root/
 "${SSH[@]}" 'set -e
 B=/root/kodi-stream-backup-$(date +%Y%m%d-%H%M%S); mkdir -p $B
 cp /opt/kodi-stream/stream-api.py /opt/kodi-stream/config.json /opt/kodi-stream/static/index.html \
@@ -39,6 +39,13 @@ if ! nginx -t; then
 fi
 systemctl reload nginx
 systemctl restart kodi-stream; sleep 3; systemctl is-active kodi-stream
+# artwork worker: restart only when it changed (a bulk run may be going)
+if ! cmp -s /root/kodi-artwork.py /opt/kodi-stream/kodi-artwork.py || ! cmp -s /root/kodi-artwork.service /etc/systemd/system/kodi-artwork.service; then
+  install -m 644 /root/kodi-artwork.py /opt/kodi-stream/kodi-artwork.py
+  install -m 644 /root/kodi-artwork.service /etc/systemd/system/kodi-artwork.service
+  systemctl daemon-reload; systemctl enable -q kodi-artwork; systemctl restart kodi-artwork
+fi
+echo "kodi-artwork: $(systemctl is-active kodi-artwork)"
 journalctl -u kodi-stream -n 3 --no-pager'
 
 echo "== after"; check

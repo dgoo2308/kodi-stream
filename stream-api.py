@@ -352,9 +352,11 @@ def art_url(kind, ident):
 
 
 def _proxy_posters(items):
-    """Rewrite each row's raw poster URL to the cached /api/thumb endpoint."""
+    """Rewrite each row's raw poster URL to the cached /api/thumb endpoint. v= changes with the
+    artwork: browsers keep a poster for a year, and Kodi can give a title another one."""
     for it in items:
-        it["poster"] = "/api/thumb/%s/%s?size=small" % (it["type"], it["id"]) if it.get("poster") else ""
+        it["poster"] = "/api/thumb/%s/%s?size=small&v=%s" % (
+            it["type"], it["id"], hashlib.sha1(it["poster"].encode()).hexdigest()[:8]) if it.get("poster") else ""
     return items
 
 

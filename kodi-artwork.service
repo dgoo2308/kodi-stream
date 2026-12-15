@@ -1,0 +1,16 @@
+[Unit]
+Description=kodi-artwork: store the Kodi library's artwork beside the media on the LaCie
+After=network-online.target kodi.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/bin/python3 -u /opt/kodi-stream/kodi-artwork.py
+Restart=on-failure
+RestartSec=60
+Nice=19
+IOSchedulingClass=idle
+CPUWeight=10
+MemoryMax=600M
+
+[Install]
+WantedBy=multi-user.target

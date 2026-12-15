@@ -208,6 +208,18 @@ fanart.tv image fails it takes the small `/preview/` version. A preview stays in
 movie / show / episode). `sized_thumb()` makes each once with Pillow (`python3-pil`) and caches it beside the source
 as `<sha1>.w360.jpg` / `.w500.jpg`; never upscaled. Without `size` the source image is served. Widths: `thumb_widths`.
 
+## Artwork on the LaCie (2026-12-15)
+Kodi's `art` table holds web links for most artwork. `kodi-artwork.py` (service `kodi-artwork`, root, idle priority)
+stores every picture except actor photos beside the media and points Kodi at the file through JSON-RPC:
+`<video>-poster.jpg`, `<show>/poster.jpg`, `<show>/season01-poster.jpg`, `<episode>-thumb.jpg`, and
+`Media/Movie Sets Artwork/<set>/poster.jpg` for movie sets. Never overwrites; waits while Kodi plays or a stream
+runs; rescans every 5 minutes, so new titles are picked up.
+- fanart.tv is 1-10 KB/s from home but fast from nell_remote. If `127.0.0.1:18443` on the box is open (an SSH
+  tunnel to `assets.fanart.tv:443` via nell_remote, used for the first bulk run) it goes through there; otherwise one
+  slow, resumable download at a time.
+- Undo: `/home/pi/kodi-artwork/original-links.jsonl` has every replaced link; full database backup from before in
+  `/home/pi/kodi-db-backup/`. Failed pictures and their retry times: `/home/pi/kodi-artwork/retry.json`.
+
 ## Downloads + weak-link playback (2026-10-31)
 - **Pause jump fixed**: EVENT playlists (see "How it plays"); hls.js `startPosition 0`, no live-latency
   chasing, `maxBufferLength 120`; Safari native starts the EVENT playlist at 0 on `loadedmetadata`.
