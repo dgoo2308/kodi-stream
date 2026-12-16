@@ -438,3 +438,17 @@ Every ffmpeg/ffprobe the app starts is `/opt/ffmpeg-unified` (ffmpeg-rockchip 8.
 `ffmpeg_unified` still exist so one can be overridden in `config.json`, but all point there. Tested after the switch:
 HW transcode 4K HEVC→720p and 1080p H.264→720p, x264 (XviD), remux. Build recipe: kodi-mediacenter
 `docs/REPRODUCE-6.19-stack.md` section 3.
+
+## Repair button for damaged downloads (2026-12-16)
+
+`/health/` shows "Damaged downloads" with a **Repair** button per torrent (page: `kodi-mediacenter`,
+`services/library-health/www/`; logic: `RepairManager` in `stream-api.py`).
+
+- `GET /api/repairs` lists them, `POST /api/repair {"hash": ...}` starts one. Owner only (LAN, or sign-in
+  `owner_user`); refused while Kodi plays.
+- Repair = `torrent-verify`, then `torrent-start`: Transmission downloads only the bad blocks. Transmission has no
+  per-block check. State is kept in `/home/pi/kodi-stream-repairs.json`, so a restart continues where it was.
+- While a repair runs Transmission names the video `<name>.part`: Kodi can't open it, and a library clean in that
+  time would drop the title. With no seeders it stays that way, so the page then asks for a second tap.
+- Only the error "Piece #N is corrupt" qualifies. "No data found" means the files were deleted; verify + start would
+  download the whole torrent again, so the API refuses it.

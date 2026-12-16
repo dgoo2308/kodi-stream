@@ -70,6 +70,9 @@ CONFIG = {
     # resume points / watched marks; everyone else keeps their own here, so they never move Kodi's.
     "owner_user": "danny",
     "progress_db": "/home/pi/kodi-stream-progress.db",
+    # Repair button on /health/ (owner only): verify a damaged torrent, then re-download its bad blocks
+    "transmission_rpc": "http://127.0.0.1:9091/transmission/rpc",
+    "repairs_json": "/home/pi/kodi-stream-repairs.json",
     "session_idle_s": 120,
     # selectable stream/download quality: name -> [max width, video bitrate, audio bitrate]
     "qualities": {"720p": [1280, "2500k", "128k"], "540p": [960, "1200k", "96k"], "360p": [640, "600k", "64k"]},
@@ -1497,9 +1500,171 @@ def warm_thumbs():
     log("thumb prewarm done: cached=%d missed=%d of %d" % (cached, missed, len(items)))
 
 
+# ----------------------------------------------------------------------------- torrent repair
+class Refused(Exception):
+    """A request that is understood but not allowed right now; the text is shown to the user."""
+
+
+class RepairManager:
+    """Repairs torrents Transmission reports as corrupt: verify everything, then start, which downloads only
+    the bad blocks. While that runs Transmission names the file <video>.part, so Kodi can't open it.
+    Only "Piece #N is corrupt" qualifies. "No data found" means the files were deleted: verify + start would
+    download the whole torrent again, so those are never listed and never accepted."""
+    FIELDS = ["hashString", "name", "status", "error", "errorString", "recheckProgress", "leftUntilDone",
+              "sizeWhenDone", "desiredAvailable", "peersSendingToUs", "rateDownload", "trackerStats"]
+    ACTIVE = ("checking", "downloading")
+
+    def __init__(self, poll_s=3, settle_s=20, keep_s=86400):
+        self.lock = threading.RLock()
+        self.poll_s, self.settle_s, self.keep_s = poll_s, settle_s, keep_s
+        self.session_id = ""
+        self.running = False
+        try:
+            with open(CONFIG["repairs_json"]) as f:
+                self.jobs = json.load(f)
+        except (OSError, ValueError):
+            self.jobs = {}
+
+    def rpc(self, method, **args):
+        for _ in range(2):
+            req = urllib.request.Request(CONFIG["transmission_rpc"],
+                                         json.dumps({"method": method, "arguments": args}).encode(),
+                                         {"Content-Type": "application/json",
+                                          "X-Transmission-Session-Id": self.session_id})
+            try:
+                with urllib.request.urlopen(req, timeout=15) as r:
+                    res = json.load(r)
+            except urllib.error.HTTPError as e:
+                if e.code != 409:
+                    raise
+                self.session_id = e.headers.get("X-Transmission-Session-Id") or ""
+                continue
+            if res.get("result") != "success":
+                raise RuntimeError("Transmission: %s" % res.get("result"))
+            return res.get("arguments") or {}
+        raise RuntimeError("Transmission refused the session id")
+
+    def torrents(self, hashes=None):
+        args = {"fields": self.FIELDS}
+        if hashes is not None:
+            args["ids"] = list(hashes)
+        return {t["hashString"]: t for t in self.rpc("torrent-get", **args)["torrents"]}
+
+    @staticmethod
+    def corrupt(t):
+        return t["error"] == 3 and "is corrupt" in t["errorString"]
+
+    @staticmethod
+    def kodi_playing():
+        try:
+            with open(CONFIG["hw_status_json"]) as f:
+                return bool((json.load(f).get("kodi") or {}).get("playing"))
+        except (OSError, ValueError):
+            return False
+
+    def save(self):
+        tmp = CONFIG["repairs_json"] + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(self.jobs, f)
+        os.replace(tmp, CONFIG["repairs_json"])
+
+    def list(self):
+        ts = self.torrents()
+        with self.lock:
+            out = []
+            for h, t in ts.items():
+                j = self.jobs.get(h)
+                if self.corrupt(t) and not (j and j["phase"] in self.ACTIVE):
+                    j = {"phase": "corrupt"}
+                if not j:
+                    continue
+                out.append({"hash": h, "name": t["name"], "size": t["sizeWhenDone"], "phase": j["phase"],
+                            "error": t["errorString"], "checked": round(t["recheckProgress"], 3),
+                            "left": t["leftUntilDone"], "bad": j.get("bad"), "available": t["desiredAvailable"],
+                            "sending": t["peersSendingToUs"], "rate": t["rateDownload"], "stopped": t["status"] == 0,
+                            "seeders": max([x.get("seederCount", -1) for x in t["trackerStats"]] or [-1])})
+        out.sort(key=lambda r: r["name"].lower())
+        return {"allowed": True, "kodi_playing": self.kodi_playing(), "items": out}
+
+    def start(self, h):
+        if not re.match(r"^[0-9a-f]{40}$", h):
+            raise Refused("Unknown download")
+        if self.kodi_playing():
+            raise Refused("Kodi is playing. Try again after the movie.")
+        with self.lock:
+            if self.jobs.get(h, {}).get("phase") in self.ACTIVE:
+                return
+            t = self.torrents([h]).get(h)
+            if not t:
+                raise Refused("This download is no longer in Transmission")
+            if not self.corrupt(t):
+                raise Refused("Transmission does not report this one as damaged")
+            self.rpc("torrent-verify", ids=[h])
+            self.jobs[h] = {"phase": "checking", "t0": time.time(), "seen": False}
+            self.save()
+            log("repair: verifying %s" % t["name"])
+        self.watch()
+
+    def step(self):
+        """Advance every running repair once; True while any is still running."""
+        with self.lock:
+            now = time.time()
+            for h in [h for h, j in self.jobs.items()
+                      if j["phase"] not in self.ACTIVE and now - j.get("t1", 0) > self.keep_s]:
+                del self.jobs[h]
+            active = [h for h, j in self.jobs.items() if j["phase"] in self.ACTIVE]
+            if not active:
+                self.save()
+                return False
+            ts = self.torrents(active)
+            for h in active:
+                j, t = self.jobs[h], ts.get(h)
+                if not t:
+                    j.update(phase="gone", t1=now)
+                    continue
+                if t["status"] in (1, 2):           # queued for / busy verifying
+                    j["seen"] = True
+                    continue
+                if j["phase"] == "checking":
+                    if not j["seen"] and now - j["t0"] < self.settle_s:
+                        continue                    # verify asked for, not picked up yet
+                    if t["error"] == 3:
+                        j.update(phase="failed", t1=now)
+                        continue
+                    j.update(phase="downloading", bad=t["leftUntilDone"])
+                    self.rpc("torrent-start", ids=[h])
+                    log("repair: %s has %d bad bytes" % (t["name"], t["leftUntilDone"]))
+                if t["error"] == 3:
+                    j.update(phase="failed", t1=now)
+                elif t["leftUntilDone"] == 0:
+                    j.update(phase="fixed", t1=now)
+                    log("repair: %s is complete" % t["name"])
+            self.save()
+            return any(j["phase"] in self.ACTIVE for j in self.jobs.values())
+
+    def watch(self):
+        with self.lock:
+            if self.running:
+                return
+            self.running = True
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    def _watch(self):
+        while True:
+            try:
+                with self.lock:
+                    if not self.step():
+                        self.running = False
+                        return
+            except Exception as e:                  # Transmission restarting: keep trying
+                log("repair: %r" % e)
+            time.sleep(self.poll_s)
+
+
 # ----------------------------------------------------------------------------- http
 SESSIONS = SessionManager()
 DOWNLOADS = DownloadManager()
+REPAIRS = RepairManager()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1512,6 +1677,10 @@ class Handler(BaseHTTPRequestHandler):
         """Signed-in person (Nellika sign-in header); '' on the LAN site = the owner."""
         u = (self.headers.get("X-Auth-User") or "").strip().lower()
         return u if re.match(r"^[a-z0-9][a-z0-9._-]{0,31}$", u) else ""
+
+    def is_owner(self):
+        """Stricter than user(): a sign-in name that user() can't parse is not the owner."""
+        return (self.headers.get("X-Auth-User") or "").strip().lower() in ("", CONFIG["owner_user"])
 
     def send_json(self, obj, code=200):
         body = json.dumps(obj).encode()
@@ -1579,6 +1748,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("X-Accel-Redirect", "/media/" + urllib.parse.quote(rel))
                 self.end_headers()
                 return
+            if p == "/api/repairs":
+                return self.send_json(REPAIRS.list() if self.is_owner() else {"allowed": False, "items": []})
             if p == "/api/downloads":
                 du = shutil.disk_usage(CONFIG["download_dir"])
                 return self.send_json({"jobs": DOWNLOADS.list(), "free_gb": round(du.free / 1e9, 1)})
@@ -1636,6 +1807,15 @@ class Handler(BaseHTTPRequestHandler):
                                                     body.get("audio"), body.get("sub") or None))
             if p == "/api/download/delete":
                 return self.send_json({"ok": DOWNLOADS.delete(str(body.get("name") or ""))})
+            if p == "/api/repair":
+                # a JSON content type can't be sent cross-site without a CORS preflight, which we never answer
+                if not self.is_owner() or not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    return self.send_json({"error": "Only the owner can repair downloads"}, 403)
+                try:
+                    REPAIRS.start(str(body.get("hash") or ""))
+                except Refused as e:
+                    return self.send_json({"error": str(e)}, 409)
+                return self.send_json({"ok": True})
             if p == "/api/stop":
                 SESSIONS.stop(str(body.get("session") or "") or None, str(body.get("client") or "")[:64] or None)
                 return self.send_json({"ok": True})
@@ -1651,4 +1831,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     log("kodi-stream on %s:%d, db %s, run dir %s" % (CONFIG["bind"], CONFIG["port"], db_path(), CONFIG["run_dir"]))
     threading.Thread(target=warm_thumbs, daemon=True).start()
+    REPAIRS.watch()     # continue a repair that was running when the service stopped
     ThreadingHTTPServer((CONFIG["bind"], CONFIG["port"]), Handler).serve_forever()
