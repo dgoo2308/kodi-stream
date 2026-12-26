@@ -538,6 +538,20 @@ def external_subs(path):
     return found
 
 
+def known_sub(path, sel):
+    """The client's subtitle choice, only if it belongs to this title: a stream number, or "ext:<file>" for one of the
+    .srt files beside the video. ffmpeg opens whatever name it gets, so any other name would let someone with an
+    account read other files on the box, or make it fetch a web address."""
+    if not sel:
+        return None
+    sel = str(sel)
+    if sel.isascii() and sel.isdigit():
+        return sel
+    if sel.startswith("ext:") and any(sel[4:] == x["path"] for x in external_subs(path)):
+        return sel
+    raise ValueError("This subtitle does not belong to this title")
+
+
 def parse_fps(s):
     try:
         n, d = s.split("/")
@@ -932,6 +946,7 @@ class SessionManager:
             raise ValueError("no video stream")
         if audio_idx is None:
             audio_idx = default_audio(probe)
+        sub_sel = known_sub(path, sub_sel)
         q = quality(qname)
         mode = decide(probe, audio_idx, sub_sel, q)
         if share and mode == "direct":
@@ -1300,6 +1315,7 @@ class DownloadManager:
             raise ValueError("unknown item")
         if not os.path.exists(meta["path"]):
             raise ValueError("file not available")
+        sub_sel = known_sub(meta["path"], sub_sel)
         q = quality(qname)
         sub = ("_s" + hashlib.sha1(str(sub_sel).encode()).hexdigest()[:6]) if sub_sel else ""
         name = "%s_%d_%s_a%s%s.mp4" % (kind, ident, q[0], "" if audio_idx is None else int(audio_idx), sub)
