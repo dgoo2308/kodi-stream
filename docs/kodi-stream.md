@@ -467,6 +467,7 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 |---|---|
 | `redownload` | broken, and not in Transmission any more, or verified there as intact (then: a different release) |
 | `verify` | Transmission still has it (`torrent.hash`): verify first, only bad blocks are fetched; nothing bad = bad release |
+| `unknown` | broken, but Transmission is off, so no telling whether a repair is enough: ask again when it runs |
 | `check` | a few errors: a person should look first |
 | `ignore` | false alarm (padding, harmless decoder messages) |
 | `wait` | file replaced since the last check |
@@ -475,8 +476,8 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 - Filters: `?action=redownload,verify`, `?verdict=DAMAGED`. The answer explains the actions itself (`actions`).
 - On the LAN: `http://kodi.local/api/broken`. Through stream.nellika.io only for `owner_user`, after sign-in.
 - Deleted files are not listed, also when Kodi still has the title.
-- The list only reads: it starts no download and deletes nothing. Without an answer from Transmission it returns
-  503, because every `verify` would otherwise look like a `redownload`.
+- The list only reads: it starts no download and deletes nothing. While Transmission is off (`transmission: false`) every
+  `redownload` and `verify` becomes `unknown`: a `verify` must not look like a `redownload`. 503 = the media drive is gone.
 
 ## Share links: one title for someone without an account (2026-12-26)
 Owner only: open a movie or episode → **Share** → 1 day / 1 week → `https://stream.nellika.io/s/<code>`. The list with

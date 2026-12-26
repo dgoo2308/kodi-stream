@@ -1930,6 +1930,8 @@ BROKEN_ACTIONS = {
                   "then remove the old file and update the Kodi library.",
     "verify": "Transmission still has this download (torrent.hash). Verify it first: if that finds bad blocks, starting the "
               "torrent fetches only those. If it finds none, the release itself is bad: get a different release.",
+    "unknown": "The file is broken, but Transmission is not running now, so it is unknown whether it can be repaired. Don't "
+               "download it again yet: ask for this list again when Transmission runs.",
     "check": "A few errors, may be hardly visible. Let a person look at the file before replacing it.",
     "ignore": "False alarm, the file plays normally. Do nothing.",
     "wait": "The file was replaced after the last health check. Do nothing until it has been checked again.",
@@ -2028,14 +2030,13 @@ def media_facts(kind, ident):
 
 
 def torrent_files():
-    """{real path of a finished or running download: torrent}. Without Transmission's answer there is no list:
-    every "verify" would turn into a full "redownload"."""
+    """{real path of a finished or running download: torrent}, None when Transmission does not answer."""
     try:
         found = REPAIRS.rpc("torrent-get", fields=["hashString", "name", "downloadDir", "percentDone", "error",
                                                    "errorString", "files", "wanted", "trackerStats"])["torrents"]
     except Exception as e:
         log("broken: Transmission: %r" % e)
-        raise Refused("Transmission does not answer, so the list can't be made. Try again later.")
+        return None
     out = {}
     for t in found:
         # error 3 without "is corrupt" = files deleted on purpose: the torrent can't be used to repair anything
@@ -2074,7 +2075,7 @@ def broken_media(action=None, verdict=None):
     for r in flagged:
         if not os.path.exists(r["path"]):       # deleted on purpose: never ask to download it again
             continue
-        t = torrents.get(os.path.realpath(r["path"]))
+        t = (torrents or {}).get(os.path.realpath(r["path"]))
         t = t and torrent_state(t, r["last_checked"] or 0)
         repairable = bool(t) and not t["verified_intact"] and not t["files_deleted"]
         details = json.loads(r["details"] or "{}")
@@ -2082,6 +2083,8 @@ def broken_media(action=None, verdict=None):
             act, reason = judge(r, details, repairable)
         except OSError as e:
             act, reason = "check", "Could not look at the file: %s" % e.strerror
+        if torrents is None and act == "redownload":    # maybe a repair is enough: don't fetch it all again
+            act = "unknown"
         items.append({"action": act, "reason": reason, "verdict": r["verdict"], "type": r["kind"], "id": r["kodi_id"],
                       "label": r["title"], **media_facts(r["kind"], r["kodi_id"]), "path": r["path"],
                       "size": r["size"], "video": (details.get("header") or {}).get("video"),
@@ -2091,10 +2094,10 @@ def broken_media(action=None, verdict=None):
     items.sort(key=lambda i: (order.index(i["action"]), i["label"].lower()))
     counts = {a: sum(i["action"] == a for i in items) for a in order}
     items = [i for i in items if (not action or i["action"] in action) and (not verdict or i["verdict"] in verdict)]
-    return {"actions": BROKEN_ACTIONS, "counts": counts, "items": items}
+    return {"transmission": torrents is not None, "actions": BROKEN_ACTIONS, "counts": counts, "items": items}
 
 
-def broken_csv(items):
+def broken_csv(items, transmission=True):
     """The list as a spreadsheet; the BOM makes Excel read it as UTF-8."""
     out = io.StringIO()
     w = csv.writer(out)
@@ -2105,7 +2108,7 @@ def broken_csv(items):
         w.writerow([i["action"], i.get("show" if tv else "title") or i["label"], i["type"],
                     i.get("show_year" if tv else "year"), i.get("season"), i.get("episode"), i.get("title") if tv else "",
                     i["reason"], i["video"], round((i["size"] or 0) / 1e6), ids.get("imdb"), ids.get("tmdb"), ids.get("tvdb"),
-                    i["checked"], "yes" if i["torrent"] else "no", i["path"]])
+                    i["checked"], "yes" if i["torrent"] else "no" if transmission else "unknown", i["path"]])
     return b"\xef\xbb\xbf" + out.getvalue().encode()
 
 
@@ -2308,7 +2311,7 @@ class Handler(BaseHTTPRequestHandler):
                 as_file = q.get("download", [""])[0]
                 if as_file not in ("csv", "json"):
                     return self.send_json(res)
-                data = broken_csv(res["items"]) if as_file == "csv" else json.dumps(res, indent=1, ensure_ascii=False).encode()
+                data = broken_csv(res["items"], res["transmission"]) if as_file == "csv" else json.dumps(res, indent=1, ensure_ascii=False).encode()
                 self.send_response(200)
                 self.send_header("Content-Type", ("text/csv" if as_file == "csv" else "application/json") + "; charset=utf-8")
                 self.send_header("Content-Disposition", attachment(time.strftime("broken-media-%Y-%m-%d.") + as_file))
