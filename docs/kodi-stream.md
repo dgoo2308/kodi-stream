@@ -471,6 +471,7 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 | `ignore` | false alarm (padding, harmless decoder messages) |
 | `wait` | file replaced since the last check |
 
+- `?download=csv` / `?download=json` = the same list as a file (links on the health page).
 - Filters: `?action=redownload,verify`, `?verdict=DAMAGED`. The answer explains the actions itself (`actions`).
 - On the LAN: `http://kodi.local/api/broken`. Through stream.nellika.io only for `owner_user`, after sign-in.
 - Deleted files are not listed, also when Kodi still has the title.

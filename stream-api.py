@@ -10,8 +10,10 @@ Design: docs/plan-hls-streaming-service-2026-09-12.md
 Standard library only, like /opt/torrent-api.
 """
 import base64
+import csv
 import glob
 import hashlib
+import io
 import json
 import os
 import re
@@ -2092,6 +2094,21 @@ def broken_media(action=None, verdict=None):
     return {"actions": BROKEN_ACTIONS, "counts": counts, "items": items}
 
 
+def broken_csv(items):
+    """The list as a spreadsheet; the BOM makes Excel read it as UTF-8."""
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["What to do", "Title", "Type", "Year", "Season", "Episode", "Episode title", "Problem", "Quality", "Size (MB)",
+                "IMDb", "TMDB", "TVDB", "Checked", "In Transmission", "File"])
+    for i in items:
+        ids, tv = i.get("ids") or {}, i["type"] == "episode"
+        w.writerow([i["action"], i.get("show" if tv else "title") or i["label"], i["type"],
+                    i.get("show_year" if tv else "year"), i.get("season"), i.get("episode"), i.get("title") if tv else "",
+                    i["reason"], i["video"], round((i["size"] or 0) / 1e6), ids.get("imdb"), ids.get("tmdb"), ids.get("tvdb"),
+                    i["checked"], "yes" if i["torrent"] else "no", i["path"]])
+    return b"\xef\xbb\xbf" + out.getvalue().encode()
+
+
 # ----------------------------------------------------------------------------- http
 SESSIONS = SessionManager()
 DOWNLOADS = DownloadManager()
@@ -2285,9 +2302,21 @@ class Handler(BaseHTTPRequestHandler):
                 if want - set(BROKEN_ACTIONS):
                     return self.send_json({"error": "action must be one of: " + ", ".join(BROKEN_ACTIONS)}, 400)
                 try:
-                    return self.send_json(broken_media(want, verdicts))
+                    res = broken_media(want, verdicts)
                 except Refused as e:
                     return self.send_json({"error": str(e)}, 503)
+                as_file = q.get("download", [""])[0]
+                if as_file not in ("csv", "json"):
+                    return self.send_json(res)
+                data = broken_csv(res["items"]) if as_file == "csv" else json.dumps(res, indent=1, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", ("text/csv" if as_file == "csv" else "application/json") + "; charset=utf-8")
+                self.send_header("Content-Disposition", attachment(time.strftime("broken-media-%Y-%m-%d.") + as_file))
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(data)
+                return
             if p == "/api/downloads":
                 du = shutil.disk_usage(CONFIG["download_dir"])
                 return self.send_json({"jobs": DOWNLOADS.list(), "free_gb": round(du.free / 1e9, 1)})
