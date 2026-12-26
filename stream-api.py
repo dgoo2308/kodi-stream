@@ -73,6 +73,7 @@ CONFIG = {
     # Repair button on /health/ (owner only): verify a damaged torrent, then re-download its bad blocks
     "transmission_rpc": "http://127.0.0.1:9091/transmission/rpc",
     "repairs_json": "/home/pi/kodi-stream-repairs.json",
+    "health_db": "/home/pi/library-health/health.db",   # library patrol results (kodi-mediacenter), read only
     "session_idle_s": 120,
     # selectable stream/download quality: name -> [max width, video bitrate, audio bitrate]
     "qualities": {"720p": [1280, "2500k", "128k"], "540p": [960, "1200k", "96k"], "360p": [640, "600k", "64k"]},
@@ -1661,6 +1662,164 @@ class RepairManager:
             time.sleep(self.poll_s)
 
 
+# ----------------------------------------------------------------------------- broken media list
+BROKEN_ACTIONS = {
+    "redownload": "The file is broken and Transmission no longer has it. Download this title again, then remove the old "
+                  "file and update the Kodi library.",
+    "verify": "Transmission still has this download (torrent.hash). Verify it first: if that finds bad blocks, starting the "
+              "torrent fetches only those. If it finds none, the release itself is bad: get a different release.",
+    "check": "A few errors, may be hardly visible. Let a person look at the file before replacing it.",
+    "ignore": "False alarm, the file plays normally. Do nothing.",
+    "wait": "The file was replaced or removed after the last health check. Do nothing until it has been checked again.",
+}
+# one message per opened file that says nothing about damage: encoder info text, a VBR MP3 frame cut by the seek,
+# parameter sets repeated later in the stream
+HARMLESS = re.compile(r"SEI type \d+ size \d+ truncated|\[mp3float .*Error while decoding MPEG audio frame|"
+                      r"VPS \d+ does not exist")
+STUB_BYTES = 5 << 20
+
+
+def zero_tail(path, span=1 << 20):
+    """Bytes of nothing but zeros at the end of the file (looks at the last MiB only)."""
+    with open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - span))
+        buf = f.read()
+    return len(buf) - len(buf.rstrip(b"\0"))
+
+
+def mp4_padding(path):
+    """Bytes in top-level 'free'/'skip' boxes: zero-filled there is normal, not damage."""
+    total, pos, size = 0, 0, os.path.getsize(path)
+    with open(path, "rb") as f:
+        for _ in range(1000):
+            f.seek(pos)
+            head = f.read(16)
+            if len(head) < 8:
+                break
+            n, kind = int.from_bytes(head[:4], "big"), head[4:8]
+            if n == 1:
+                n = int.from_bytes(head[8:16], "big")
+            elif n == 0:
+                n = size - pos
+            if n < 8:
+                break
+            if kind in (b"free", b"skip"):
+                total += n
+            pos += n
+    return total
+
+
+def judge(row, details, in_torrent):
+    """(action, reason) for one flagged file. Pure rules on the stored check plus a look at the file's ends."""
+    path, verdict = row["path"], row["verdict"]
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        if verdict != "MISSING":
+            return "wait", "The file is gone since the last check"
+        return "redownload", "The file is not on the disk"
+    if verdict == "MISSING" or st.st_size != row["size"] or abs(st.st_mtime - (row["mtime"] or 0)) > 1:
+        return "wait", "The file changed since the last check"
+    broken = "verify" if in_torrent else "redownload"
+    if os.path.basename(path).startswith("~uTorrentPartFile"):
+        return broken, "Not a video: a leftover of an unfinished torrent; there is no usable file for this title"
+    if st.st_size < STUB_BYTES:
+        return broken, "The file is only %d kB" % (st.st_size // 1000)
+    if verdict in ("READ_ERROR", "CHANGED", "DAMAGED"):
+        text = (row["summary"] or "").strip()
+        if text.startswith("ffprobe failed"):
+            text = "The file can't be opened (unreadable header)"
+        return broken, text
+    # WARNING
+    ext = os.path.splitext(path)[1].lower()
+    tail = zero_tail(path) if ext in (".mkv", ".avi", ".ts") else 0
+    if tail >= 4096:
+        return broken, "The end of the file is empty (last %d kB): the download never finished" % (tail // 1000)
+    samples = (details.get("decode") or {}).get("samples") or []
+    first = [s.get("first") or "" for s in samples]
+    zero = row["zero_blocks"] or 0
+    if zero and not (row["severe"] or row["other"]) and ext in (".mp4", ".m4v", ".mov") and mp4_padding(path) >= zero << 20:
+        return "ignore", "The empty part is normal padding inside the MP4"
+    if (samples and not zero and all(HARMLESS.search(f) for f in first)
+            and all(s["severe"] <= 1 and s["other"] <= 5 and not s.get("audio") for s in samples)):
+        return "ignore", "The same harmless message at every position"
+    hit = [s for s in samples if s["severe"] or s["other"] >= 5 or s.get("audio")]
+    if sum(s["other"] + s["severe"] for s in hit) >= 100:
+        return broken, "Heavy errors around %s" % ", ".join("%d%%" % s["at"] for s in hit)
+    where = "at every position checked" if hit and len(hit) == len(samples) else \
+        "around " + ", ".join("%d%%" % s["at"] for s in hit) if hit else ""
+    reason = ("%s %s" % ((row["summary"] or "Warnings").strip(), where)).strip()
+    return ("verify" if in_torrent else "check"), reason
+
+
+def media_facts(kind, ident):
+    """Title, year, season/episode and the online ids: what is needed to find the same title again."""
+    if kind == "movie":
+        r = rows("SELECT c00 AS title, substr(premiered,1,4) AS year FROM movie_view WHERE idMovie=?", (ident,))
+        ids = [("ids", "movie", ident)]
+    else:
+        r = rows("SELECT e.c00 AS title, e.strTitle AS show, substr(s.c05,1,4) AS show_year, e.idShow,"
+                 " CAST(e.c12 AS INTEGER) AS season, CAST(e.c13 AS INTEGER) AS episode"
+                 " FROM episode_view e LEFT JOIN tvshow s ON s.idShow = e.idShow WHERE e.idEpisode=?", (ident,))
+        ids = [("ids", "episode", ident)] + ([("show_ids", "tvshow", r[0].pop("idShow"))] if r else [])
+    out = r[0] if r else {}
+    for key, media_type, i in ids:
+        out[key] = {u["type"].lower(): u["value"] for u in rows(
+            "SELECT type, value FROM uniqueid WHERE media_type=? AND media_id=?", (media_type, i))
+            if u["type"].lower() in ("imdb", "tmdb", "tvdb") and u["value"]}
+    return out
+
+
+def torrent_files():
+    """{real path of a finished or running download: torrent}. Without Transmission's answer there is no list:
+    every "verify" would turn into a full "redownload"."""
+    try:
+        found = REPAIRS.rpc("torrent-get", fields=["hashString", "name", "downloadDir", "percentDone", "error",
+                                                   "errorString", "files"])["torrents"]
+    except Exception as e:
+        log("broken: Transmission: %r" % e)
+        raise Refused("Transmission does not answer, so the list can't be made. Try again later.")
+    out = {}
+    for t in found:
+        # error 3 without "is corrupt" = files deleted on purpose: the torrent can't be used to repair anything
+        if t["error"] == 3 and "is corrupt" not in t["errorString"]:
+            continue
+        for f in t["files"]:
+            out[os.path.realpath(os.path.join(t["downloadDir"], f["name"]))] = {
+                "hash": t["hashString"], "name": t["name"], "percent_done": round(100 * t["percentDone"], 1)}
+    return out
+
+
+def broken_media(action=None, verdict=None):
+    """Everything the health patrol flagged, each with what to do about it."""
+    con = sqlite3.connect("file:%s?mode=ro" % CONFIG["health_db"], uri=True, timeout=10)
+    con.row_factory = sqlite3.Row
+    try:
+        flagged = [dict(r) for r in con.execute(
+            "SELECT path, kind, kodi_id, title, size, mtime, last_checked, verdict, summary, details, zero_blocks, severe,"
+            " other FROM files WHERE in_library=1 AND verdict IS NOT NULL AND verdict != 'OK' ORDER BY title")]
+    finally:
+        con.close()
+    torrents = torrent_files()
+    items = []
+    for r in flagged:
+        t = torrents.get(os.path.realpath(r["path"]))
+        details = json.loads(r["details"] or "{}")
+        try:
+            act, reason = judge(r, details, bool(t))
+        except OSError as e:
+            act, reason = "check", "Could not look at the file: %s" % e.strerror
+        items.append({"action": act, "reason": reason, "verdict": r["verdict"], "type": r["kind"], "id": r["kodi_id"],
+                      "label": r["title"], **media_facts(r["kind"], r["kodi_id"]), "path": r["path"],
+                      "size": r["size"], "video": (details.get("header") or {}).get("video"), "checked": time.strftime("%Y-%m-%d", time.localtime(r["last_checked"])),
+                      "torrent": t})
+    order = list(BROKEN_ACTIONS)
+    items.sort(key=lambda i: (order.index(i["action"]), i["label"].lower()))
+    counts = {a: sum(i["action"] == a for i in items) for a in order}
+    items = [i for i in items if (not action or i["action"] in action) and (not verdict or i["verdict"] in verdict)]
+    return {"actions": BROKEN_ACTIONS, "counts": counts, "items": items}
+
+
 # ----------------------------------------------------------------------------- http
 SESSIONS = SessionManager()
 DOWNLOADS = DownloadManager()
@@ -1750,6 +1909,17 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if p == "/api/repairs":
                 return self.send_json(REPAIRS.list() if self.is_owner() else {"allowed": False, "items": []})
+            if p == "/api/broken":
+                if not self.is_owner():
+                    return self.send_json({"error": "Only the owner can see this"}, 403)
+                pick = lambda k: {x.strip() for x in ",".join(q.get(k, [])).split(",") if x.strip()}
+                want, verdicts = pick("action"), {v.upper() for v in pick("verdict")}
+                if want - set(BROKEN_ACTIONS):
+                    return self.send_json({"error": "action must be one of: " + ", ".join(BROKEN_ACTIONS)}, 400)
+                try:
+                    return self.send_json(broken_media(want, verdicts))
+                except Refused as e:
+                    return self.send_json({"error": str(e)}, 503)
             if p == "/api/downloads":
                 du = shutil.disk_usage(CONFIG["download_dir"])
                 return self.send_json({"jobs": DOWNLOADS.list(), "free_gb": round(du.free / 1e9, 1)})

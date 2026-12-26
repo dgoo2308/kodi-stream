@@ -452,3 +452,21 @@ HW transcode 4K HEVC→720p and 1080p H.264→720p, x264 (XviD), remux. Build re
   time would drop the title. With no seeders it stays that way, so the page then asks for a second tap.
 - Only the error "Piece #N is corrupt" qualifies. "No data found" means the files were deleted; verify + start would
   download the whole torrent again, so the API refuses it.
+
+## List of broken media for an AI or script (2026-12-26)
+
+`GET /api/broken` returns every file the library patrol flagged (`health.db` of kodi-mediacenter `library-health`, read
+only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the matching torrent, and an `action`:
+
+| action | meaning |
+|---|---|
+| `redownload` | broken, and Transmission no longer has it |
+| `verify` | Transmission still has it (`torrent.hash`): verify first, only bad blocks are fetched; nothing bad = bad release |
+| `check` | a few errors: a person should look first |
+| `ignore` | false alarm (padding, harmless decoder messages) |
+| `wait` | file replaced or gone since the last check |
+
+- Filters: `?action=redownload,verify`, `?verdict=DAMAGED`. The answer explains the actions itself (`actions`).
+- On the LAN: `http://kodi.local/api/broken`. Through stream.nellika.io only for `owner_user`, after sign-in.
+- The list only reads: it starts no download and deletes nothing. Without an answer from Transmission it returns
+  503, because every `verify` would otherwise look like a `redownload`.
