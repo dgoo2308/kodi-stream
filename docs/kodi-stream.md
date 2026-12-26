@@ -464,10 +464,11 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 | `verify` | Transmission still has it (`torrent.hash`): verify first, only bad blocks are fetched; nothing bad = bad release |
 | `check` | a few errors: a person should look first |
 | `ignore` | false alarm (padding, harmless decoder messages) |
-| `wait` | file replaced or gone since the last check |
+| `wait` | file replaced since the last check |
 
 - Filters: `?action=redownload,verify`, `?verdict=DAMAGED`. The answer explains the actions itself (`actions`).
 - On the LAN: `http://kodi.local/api/broken`. Through stream.nellika.io only for `owner_user`, after sign-in.
+- Deleted files are not listed, also when Kodi still has the title.
 - The list only reads: it starts no download and deletes nothing. Without an answer from Transmission it returns
   503, because every `verify` would otherwise look like a `redownload`.
 

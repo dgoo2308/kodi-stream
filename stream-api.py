@@ -1882,7 +1882,7 @@ BROKEN_ACTIONS = {
               "torrent fetches only those. If it finds none, the release itself is bad: get a different release.",
     "check": "A few errors, may be hardly visible. Let a person look at the file before replacing it.",
     "ignore": "False alarm, the file plays normally. Do nothing.",
-    "wait": "The file was replaced or removed after the last health check. Do nothing until it has been checked again.",
+    "wait": "The file was replaced after the last health check. Do nothing until it has been checked again.",
 }
 # one message per opened file that says nothing about damage: encoder info text, a VBR MP3 frame cut by the seek,
 # parameter sets repeated later in the stream
@@ -1924,12 +1924,7 @@ def mp4_padding(path):
 def judge(row, details, in_torrent):
     """(action, reason) for one flagged file. Pure rules on the stored check plus a look at the file's ends."""
     path, verdict = row["path"], row["verdict"]
-    try:
-        st = os.stat(path)
-    except FileNotFoundError:
-        if verdict != "MISSING":
-            return "wait", "The file is gone since the last check"
-        return "redownload", "The file is not on the disk"
+    st = os.stat(path)
     if verdict == "MISSING" or st.st_size != row["size"] or abs(st.st_mtime - (row["mtime"] or 0)) > 1:
         return "wait", "The file changed since the last check"
     broken = "verify" if in_torrent else "redownload"
@@ -2012,9 +2007,13 @@ def broken_media(action=None, verdict=None):
             " other FROM files WHERE in_library=1 AND verdict IS NOT NULL AND verdict != 'OK' ORDER BY title")]
     finally:
         con.close()
+    if not os.path.isdir(CONFIG["media_root"]):
+        raise Refused("The media drive is not connected.")
     torrents = torrent_files()
     items = []
     for r in flagged:
+        if not os.path.exists(r["path"]):       # deleted on purpose: never ask to download it again
+            continue
         t = torrents.get(os.path.realpath(r["path"]))
         details = json.loads(r["details"] or "{}")
         try:
