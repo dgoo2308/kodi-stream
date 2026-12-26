@@ -20,7 +20,7 @@ if [[ "$SESSION" != *'"session": null'* && "${FORCE:-}" != 1 ]]; then
   echo "Someone is watching (a restart would end the stream). Re-run later, or FORCE=1 $0"; exit 2
 fi
 
-"${SCP[@]}" stream-api.py kodi-artwork.py kodi-artwork.service static/index.html nginx-kodi-stream.conf nginx-kodi-stream-lan.conf root@127.0.0.1:/root/
+"${SCP[@]}" stream-api.py kodi-artwork.py kodi-artwork.service static/index.html static/share.html nginx-kodi-stream.conf nginx-kodi-stream-lan.conf root@127.0.0.1:/root/
 "${SSH[@]}" 'set -e
 B=/root/kodi-stream-backup-$(date +%Y%m%d-%H%M%S); mkdir -p $B
 cp /opt/kodi-stream/stream-api.py /opt/kodi-stream/config.json /opt/kodi-stream/static/index.html \
@@ -28,6 +28,7 @@ cp /opt/kodi-stream/stream-api.py /opt/kodi-stream/config.json /opt/kodi-stream/
 echo "backup: $B"
 install -m 644 /root/stream-api.py /opt/kodi-stream/stream-api.py
 install -m 644 /root/index.html /opt/kodi-stream/static/index.html
+install -m 644 /root/share.html /opt/kodi-stream/static/share.html
 install -m 644 /root/nginx-kodi-stream.conf /etc/nginx/sites-available/kodi-stream
 install -m 644 /root/nginx-kodi-stream-lan.conf /etc/nginx/sites-available/kodi-stream-lan
 install -d -o pi -g pi -m 755 /home/pi/kodi-stream-dl

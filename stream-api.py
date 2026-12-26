@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sqlite3
 import subprocess
@@ -75,6 +76,10 @@ CONFIG = {
     "repairs_json": "/home/pi/kodi-stream-repairs.json",
     "health_db": "/home/pi/library-health/health.db",   # library patrol results (kodi-mediacenter), read only
     "session_idle_s": 120,
+    # share links (/s/<code> on the VPS, no sign-in): one title for a limited time, see ShareManager
+    "share_url": "https://stream.nellika.io/s/",
+    "share_days": [1, 7],
+    "shares_json": "/home/pi/kodi-stream-shares.json",
     # selectable stream/download quality: name -> [max width, video bitrate, audio bitrate]
     "qualities": {"720p": [1280, "2500k", "128k"], "540p": [960, "1200k", "96k"], "360p": [640, "600k", "64k"]},
     "default_quality": "720p",
@@ -773,6 +778,7 @@ class Session:
         _SESSION_SEQ[0] += 1
         self.id = "%d%02d" % (int(time.time() * 1000), _SESSION_SEQ[0] % 100)
         self.client = client          # the browser that owns this stream (one stream per device)
+        self.share = None             # id of the share link this stream belongs to (a guest's stream)
         self.last_seen = time.time()  # last poll from that browser
         self.enc = enc
         self.q = q or quality(None)
@@ -892,6 +898,7 @@ class SessionManager:
         self.lock = threading.Lock()
         self.sessions = {}    # id -> Session
         self.ended = {}       # id -> reason, so a device can say why its stream is gone
+        self.ended_share = {} # id -> share link id, for the ended streams of guests
         os.makedirs(CONFIG["run_dir"], exist_ok=True)
         for d in glob.glob(os.path.join(CONFIG["run_dir"], "*")):
             shutil.rmtree(d, ignore_errors=True)
@@ -903,11 +910,17 @@ class SessionManager:
         if s:
             s.stop()
             self.ended[sid] = reason
+            if s.share:
+                self.ended_share[sid] = s.share
             while len(self.ended) > 50:
-                self.ended.pop(next(iter(self.ended)))
+                old = next(iter(self.ended))
+                self.ended.pop(old)
+                self.ended_share.pop(old, None)
             log("session %s ended: %s" % (sid, reason))
 
-    def start(self, kind, ident, offset, audio_idx, sub_sel, enc="rkmpp", qname=None, client=None):
+    def start(self, kind, ident, offset, audio_idx, sub_sel, enc="rkmpp", qname=None, client=None, share=None):
+        """share: id of a share link. Such a guest has one stream per link, never the file itself (direct),
+        and never takes the place of someone who is signed in; those may take a guest's place."""
         meta = item(kind, ident)
         if not meta:
             raise ValueError("unknown item")
@@ -921,37 +934,70 @@ class SessionManager:
             audio_idx = default_audio(probe)
         q = quality(qname)
         mode = decide(probe, audio_idx, sub_sel, q)
+        if share and mode == "direct":
+            mode = "remux"          # same video, but as a stream that can be ended when the link is
         enc = effective_encoder(enc, mode, probe)
         if enc == "unified":
             mode = "transcode-hw"   # decide() marks 10-bit as transcode-sw; the unified chain decodes it in HW
         with self.lock:
             # this device's previous stream (seek / track change / next title) makes way first
             for sid, old in list(self.sessions.items()):
-                if client is None or old.client == client:
+                if old.share == share if share else (client is None or old.client == client):
                     self._end(sid, "replaced on the same device")
             if mode == "direct":
                 rel = os.path.relpath(path, CONFIG["media_root"])
                 return {"mode": "direct", "url": "/api/direct/%s/%s" % (kind, ident), "offset": 0,
                         "duration": probe["duration"], "title": meta["title"], "path": rel}
             if CONFIG.get("kodi_first") and is_4k(probe) and kodi_playing_4k():
+                if not share:
+                    self._yield_guest(lambda: sum(1 for x in self.sessions.values() if is_4k(x.probe))
+                                      >= int(CONFIG["max_4k_streams_with_kodi_4k"]), lambda x: is_4k(x.probe))
                 n4k = sum(1 for x in self.sessions.values() if is_4k(x.probe))
                 if n4k >= int(CONFIG["max_4k_streams_with_kodi_4k"]):
                     log("refused 4K stream %r: Kodi is playing 4K, %d 4K stream(s) running" % (meta.get("title"), n4k))
                     raise RuntimeError("The TV is playing a 4K film. While it plays, only %d 4K stream can run "
                                        "(video memory). Try a 1080p title or again after the film."
                                        % int(CONFIG["max_4k_streams_with_kodi_4k"]))
-            while len(self.sessions) >= max(1, int(CONFIG["max_sessions"])):
+            limit = max(1, int(CONFIG["max_sessions"]))
+            if share and len(self.sessions) >= limit:
+                raise Refused("The box is busy with other streams. Please try again later.")
+            self._yield_guest(lambda: len(self.sessions) >= limit)
+            while len(self.sessions) >= limit:
                 sid = min(self.sessions, key=lambda k: self.sessions[k].last_seen)
                 self._end(sid, "another device started a stream (limit %d at a time)" % CONFIG["max_sessions"])
             if mode == "transcode-sw" and mem_available_kb() < CONFIG["min_mem_available_kb"]:
                 raise RuntimeError("not enough free memory for a software-decode session")
             s = Session(kind, ident, meta, probe, offset, audio_idx, sub_sel, mode, enc, q, client)
+            s.share = share
             os.makedirs(s.dir)
             self._launch(s, path)
             if sub_sel:
                 start_subs(s, path)
             self.sessions[s.id] = s
             return s.info()
+
+    def _yield_guest(self, full, which=lambda x: True):
+        """Signed-in people go first: while full(), end guests' streams (the quietest first)."""
+        guests = sorted((x for x in self.sessions.values() if x.share and which(x)), key=lambda x: x.last_seen)
+        for x in guests:
+            if not full():
+                break
+            self._end(x.id, "someone signed in needed the place")
+
+    def share_session(self, share, sid):
+        """The live stream sid if it belongs to this share link (marks it as watched), else None."""
+        with self.lock:
+            s = self.sessions.get(sid)
+            if not s or s.share != share:
+                return None
+            s.last_seen = time.time()
+            return s
+
+    def end_shares(self, keep, reason):
+        """End the streams of every share link for which keep(link id) is false."""
+        with self.lock:
+            for sid in [k for k, v in self.sessions.items() if v.share and not keep(v.share)]:
+                self._end(sid, reason)
 
     def _kodi_first(self):
         """Every 3 s: when Kodi plays 4K, stop the newest 4K streams beyond max_4k_streams_with_kodi_4k so
@@ -961,7 +1007,8 @@ class SessionManager:
             if not CONFIG.get("kodi_first") or not kodi_playing_4k():
                 continue
             with self.lock:
-                four = sorted((x for x in self.sessions.values() if is_4k(x.probe)), key=lambda x: x.started)
+                four = sorted((x for x in self.sessions.values() if is_4k(x.probe)),
+                              key=lambda x: (bool(x.share), x.started))   # guests' streams go first
                 for x in four[int(CONFIG["max_4k_streams_with_kodi_4k"]):]:
                     self._end(x.id, "the TV started a 4K film; this 4K stream was stopped to free video memory "
                                     "for it (Kodi first). A 1080p title still works")
@@ -1501,6 +1548,155 @@ def warm_thumbs():
     log("thumb prewarm done: cached=%d missed=%d of %d" % (cached, missed, len(items)))
 
 
+# ----------------------------------------------------------------------------- share links
+class ShareManager:
+    """Links that let someone without an account watch ONE movie or episode until a deadline.
+    The code in the link is 192 random bits; only its SHA-256 is stored, so the file does not give working links
+    away and a link can be shown once only, when it is made. Guests reach nothing but Handler.guest()."""
+    KEEP_S = 30 * 86400         # remember expired links this long, so a visitor reads "expired"
+
+    def __init__(self, poll_s=5):
+        self.lock = threading.Lock()
+        self.links = {}         # sha256(code) -> {id, type, item, path, title, created, expires, played}
+        self.poll_s = poll_s
+        try:
+            with open(CONFIG["shares_json"]) as f:
+                self.links = json.load(f)
+        except FileNotFoundError:
+            pass
+        except Exception as e:
+            log("share links unreadable, starting without any: %r" % e)
+        threading.Thread(target=self._watch, daemon=True).start()
+
+    @staticmethod
+    def key(code):
+        return hashlib.sha256(code.encode()).hexdigest()
+
+    def save(self):
+        tmp = CONFIG["shares_json"] + ".tmp"
+        with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(self.links, f)
+        os.replace(tmp, CONFIG["shares_json"])
+
+    def create(self, kind, ident, days):
+        if days not in CONFIG["share_days"]:
+            raise Refused("Unknown duration")
+        meta = item(kind, ident)
+        if not meta:
+            raise Refused("Only a movie or a single episode can be shared")
+        code, now = secrets.token_urlsafe(24), time.time()
+        link = {"id": secrets.token_hex(8), "type": kind, "item": ident, "path": meta["path"],
+                "title": display_title(meta), "created": int(now), "expires": int(now + days * 86400), "played": 0}
+        with self.lock:
+            self.links[self.key(code)] = link
+            self.save()
+        log("share link %s made for %r, %d day(s)" % (link["id"], link["title"], days))
+        return {"id": link["id"], "url": CONFIG["share_url"] + code, "title": link["title"], "expires": link["expires"]}
+
+    def list(self):
+        now = time.time()
+        watching = {s.share for s in list(SESSIONS.sessions.values()) if s.share}
+        with self.lock:
+            out = [{k: l[k] for k in ("id", "title", "created", "expires", "played")} | {"watching": l["id"] in watching}
+                   for l in self.links.values() if l["expires"] > now]
+        return sorted(out, key=lambda l: l["expires"])
+
+    def revoke(self, ident):
+        with self.lock:
+            for k in [k for k, l in self.links.items() if l["id"] == ident]:
+                log("share link %s stopped" % ident)
+                del self.links[k]
+                self.save()
+        SESSIONS.end_shares(self.valid, "the link was stopped")
+
+    def find(self, code):
+        """(link, "") or (None, why not)"""
+        with self.lock:
+            link = self.links.get(self.key(code))
+        if not link:
+            return None, "unknown"
+        if link["expires"] <= time.time():
+            return None, "expired"
+        return link, ""
+
+    def valid(self, ident):
+        with self.lock:
+            return any(l["id"] == ident and l["expires"] > time.time() for l in self.links.values())
+
+    @staticmethod
+    def meta(link):
+        """The shared title, or None when it is gone. Kodi can give a freed id to another title, so the file must
+        still be the one that was shared."""
+        meta = item(link["type"], link["item"])
+        return meta if meta and meta["path"] == link["path"] and os.path.exists(meta["path"]) else None
+
+    def info(self, link):
+        meta = self.meta(link)
+        out = {"title": link["title"], "type": link["type"], "expires": link["expires"], "available": bool(meta),
+               "poster": bool(art_url(link["type"], link["item"])) if meta else False}
+        if meta:
+            probe = ffprobe(meta["path"])
+            track = lambda t, key: {"key": key, "lang": t["lang"], "title": t.get("title", ""),
+                                    "channels": t.get("channels")}
+            out.update(duration=probe["duration"], default_audio=default_audio(probe),
+                       audio=[track(a, a["index"]) for a in probe["audio"]],
+                       subs=[track(x, str(x["index"])) for x in probe["subs"] if x["text"]]
+                       + [track(x, "ext:%d" % i) for i, x in enumerate(external_subs(meta["path"]))],
+                       qualities=list(CONFIG["qualities"]), default_quality=quality(None)[0])
+        return out
+
+    def play(self, link, body):
+        meta = self.meta(link)
+        if not meta:
+            raise Refused("This video is not available at the moment.")
+        # everything a guest sends becomes a number or a known name: "ext:<path>" would name any file on the box
+        offset = float(body.get("offset") or 0)
+        audio, sub = body.get("audio"), str(body.get("sub") or "")
+        if sub.startswith("ext:"):
+            sub = "ext:" + external_subs(meta["path"])[abs(int(sub[4:]))]["path"]
+        elif sub:
+            sub = str(abs(int(sub)))
+        res = SESSIONS.start(link["type"], link["item"], offset if 0 < offset < 360000 else 0.0,
+                             None if audio is None else abs(int(audio)), sub or None, CONFIG["default_encoder"],
+                             str(body.get("quality") or ""), share=link["id"])
+        if not self.valid(link["id"]):          # stopped or expired while the stream was starting
+            SESSIONS.end_shares(self.valid, "the link ended")
+            raise Refused("This link has ended.")
+        with self.lock:
+            link["played"] = int(time.time())
+            self.save()
+        return self.public(res)
+
+    @staticmethod
+    def public(info):
+        return {k: info[k] for k in ("session", "offset", "duration", "produced", "complete", "alive", "ready")}
+
+    def status(self, link, sid):
+        s = SESSIONS.share_session(link["id"], sid)
+        if s:
+            return self.public(s.info())
+        why = SESSIONS.ended.get(sid, "") if SESSIONS.ended_share.get(sid) == link["id"] else ""
+        return {"session": None, "ended":
+                "This link was opened in another browser." if why.startswith("replaced") else
+                "Nothing was watched for a while." if why.startswith("idle") else
+                "The box needed the room for something else. Please try again later." if why else "The stream has ended."}
+
+    def _watch(self):
+        """A stream that is running ends within poll_s of its link's deadline."""
+        while True:
+            time.sleep(self.poll_s)
+            try:
+                SESSIONS.end_shares(self.valid, "the link expired")
+                with self.lock:
+                    old = [k for k, l in self.links.items() if l["expires"] < time.time() - self.KEEP_S]
+                    for k in old:
+                        del self.links[k]
+                    if old:
+                        self.save()
+            except Exception as e:
+                log("share links: %r" % e)
+
+
 # ----------------------------------------------------------------------------- torrent repair
 class Refused(Exception):
     """A request that is understood but not allowed right now; the text is shown to the user."""
@@ -1811,7 +2007,8 @@ def broken_media(action=None, verdict=None):
             act, reason = "check", "Could not look at the file: %s" % e.strerror
         items.append({"action": act, "reason": reason, "verdict": r["verdict"], "type": r["kind"], "id": r["kodi_id"],
                       "label": r["title"], **media_facts(r["kind"], r["kodi_id"]), "path": r["path"],
-                      "size": r["size"], "video": (details.get("header") or {}).get("video"), "checked": time.strftime("%Y-%m-%d", time.localtime(r["last_checked"])),
+                      "size": r["size"], "video": (details.get("header") or {}).get("video"),
+                      "checked": time.strftime("%Y-%m-%d", time.localtime(r["last_checked"])),
                       "torrent": t})
     order = list(BROKEN_ACTIONS)
     items.sort(key=lambda i: (order.index(i["action"]), i["label"].lower()))
@@ -1824,13 +2021,15 @@ def broken_media(action=None, verdict=None):
 SESSIONS = SessionManager()
 DOWNLOADS = DownloadManager()
 REPAIRS = RepairManager()
+SHARES = ShareManager()
 
 
 class Handler(BaseHTTPRequestHandler):
     server_version = "kodi-stream/0.1"
 
     def log_message(self, fmt, *args):
-        log("%s %s" % (self.address_string(), fmt % args))
+        # the code of a share link is a key: not in the log
+        log("%s %s" % (self.address_string(), re.sub(r"(/share/)[^/? ]+", r"\1...", fmt % args)))
 
     def user(self):
         """Signed-in person (Nellika sign-in header); '' on the LAN site = the owner."""
@@ -1854,7 +2053,98 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         return json.loads(self.rfile.read(n).decode() or "{}") if n else {}
 
+    # ---- guests: everything someone with a share link can reach, and nothing else
+    GUEST_GET = re.compile(r"/api/share/([A-Za-z0-9_-]{32})(?:/?|/(info|poster|session|subs|hls\.min\.js|"
+                           r"hls/(\d{10,20})/((?:master|stream_0)\.m3u8|seg_0_\d{5,9}\.ts)))")
+    GUEST_POST = re.compile(r"/api/share/([A-Za-z0-9_-]{32})/(play|stop)")
+    GUEST_WHY = {"expired": (410, "This link has expired."), "unknown": (404, "This link does not work (any more).")}
+
+    def guest(self, routes):
+        """Answer a request that comes with a share link; False when it is an ordinary one.
+        The VPS marks the traffic it lets in without a sign-in with X-Share-Guest. That mark matters: for the rest
+        of this API a request without X-Auth-User is the owner's, so a marked one never gets there."""
+        u = urllib.parse.urlparse(self.path)
+        if not u.path.startswith("/api/share/"):
+            if self.headers.get("X-Share-Guest") is None:
+                return False
+            self.send_json({"error": "not found"}, 404)
+            return True
+        try:
+            self.answer_guest(routes.fullmatch(u.path), urllib.parse.parse_qs(u.query))
+        except Refused as e:
+            self.send_json({"error": str(e)}, 409)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as e:      # the text may hold a path: for the log only
+            log("share request failed: %r" % e)
+            self.send_json({"error": "This can't be played right now."}, 500)
+        return True
+
+    def answer_guest(self, m, q):
+        if not m:
+            return self.send_json({"error": "not found"}, 404)
+        what = m.group(2)
+        link, why = SHARES.find(m.group(1))
+        if not what:                # the page itself, also for a dead link: it explains
+            return self.send_guest_page(self.GUEST_WHY[why][0] if why else 200)
+        if not link:
+            code, text = self.GUEST_WHY[why]
+            return self.send_json({"error": text}, code)
+        if what == "info":
+            return self.send_json(SHARES.info(link))
+        if what == "play":
+            return self.send_json(SHARES.play(link, self.read_json()))
+        if what == "session":
+            return self.send_json(SHARES.status(link, q.get("id", [""])[0]))
+        if what in ("subs", "stop"):
+            sid = str(self.read_json().get("session") or "") if what == "stop" else q.get("id", [""])[0]
+            own = SESSIONS.share_session(link["id"], sid)
+            if what == "stop":
+                if own:
+                    SESSIONS.stop(sid)
+                return self.send_json({"ok": True})
+            start = max(0, int(q.get("from", ["0"])[0] or 0))
+            return self.send_json(SESSIONS.subs(sid, start) if own else {"cues": [], "next": start, "done": True})
+        if what == "hls.min.js":
+            return self.accel("/hls.min.js", "text/javascript", "private, max-age=86400")
+        if what == "poster":
+            raw = art_url(link["type"], link["item"]) if SHARES.meta(link) else None
+            got = sized_thumb(raw, "large") if raw else None
+            if not got:
+                return self.send_json({"error": "not found"}, 404)
+            return self.accel("/thumbcache/" + urllib.parse.quote(os.path.basename(got[0])), got[1],
+                              "private, max-age=3600")
+        sid, name = m.group(3), m.group(4)      # a file of the guest's own stream
+        if not SESSIONS.share_session(link["id"], sid):
+            return self.send_json({"error": "not found"}, 404)
+        return self.accel("/hls/%s/%s" % (sid, name),
+                          "video/mp2t" if name.endswith(".ts") else "application/vnd.apple.mpegurl", "no-store")
+
+    def accel(self, uri, ctype, cache):
+        """Let nginx send a file: this uri is one of its own locations."""
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", cache)
+        self.send_header("X-Accel-Redirect", uri)
+        self.end_headers()
+
+    def send_guest_page(self, code):
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "static", "share.html"), "rb") as f:
+            body = f.read()
+        self.send_response(code)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Security-Policy",
+                         "default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data:; "
+                         "connect-src 'self'; media-src 'self' blob:; worker-src blob:; base-uri 'none'; "
+                         "form-action 'none'; frame-ancestors 'none'")
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self):
+        if self.guest(self.GUEST_GET):
+            return
         u = urllib.parse.urlparse(self.path)
         q = urllib.parse.parse_qs(u.query)
         p = u.path
@@ -1907,6 +2197,9 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("X-Accel-Redirect", "/media/" + urllib.parse.quote(rel))
                 self.end_headers()
                 return
+            if p == "/api/shares":
+                return self.send_json({"allowed": True, "days": CONFIG["share_days"], "items": SHARES.list()}
+                                      if self.is_owner() else {"allowed": False, "items": []})
             if p == "/api/repairs":
                 return self.send_json(REPAIRS.list() if self.is_owner() else {"allowed": False, "items": []})
             if p == "/api/broken":
@@ -1962,6 +2255,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"error": str(e)}, 500)
 
     def do_POST(self):
+        if self.guest(self.GUEST_POST):
+            return
         p = urllib.parse.urlparse(self.path).path
         try:
             body = self.read_json()
@@ -1977,6 +2272,17 @@ class Handler(BaseHTTPRequestHandler):
                                                     body.get("audio"), body.get("sub") or None))
             if p == "/api/download/delete":
                 return self.send_json({"ok": DOWNLOADS.delete(str(body.get("name") or ""))})
+            if p in ("/api/shares", "/api/shares/revoke"):
+                # JSON only: see /api/repair
+                if not self.is_owner() or not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                    return self.send_json({"error": "Only the owner can share"}, 403)
+                if p == "/api/shares/revoke":
+                    SHARES.revoke(str(body.get("id") or ""))
+                    return self.send_json({"ok": True})
+                try:
+                    return self.send_json(SHARES.create(body.get("type"), int(body["id"]), body.get("days")))
+                except Refused as e:
+                    return self.send_json({"error": str(e)}, 409)
             if p == "/api/repair":
                 # a JSON content type can't be sent cross-site without a CORS preflight, which we never answer
                 if not self.is_owner() or not (self.headers.get("Content-Type") or "").startswith("application/json"):

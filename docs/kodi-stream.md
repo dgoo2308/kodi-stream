@@ -470,3 +470,24 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 - On the LAN: `http://kodi.local/api/broken`. Through stream.nellika.io only for `owner_user`, after sign-in.
 - The list only reads: it starts no download and deletes nothing. Without an answer from Transmission it returns
   503, because every `verify` would otherwise look like a `redownload`.
+
+## Share links: one title for someone without an account (2026-12-26)
+Owner only: open a movie or episode → **Share** → 1 day / 1 week → `https://stream.nellika.io/s/<code>`. The list with
+**Stop sharing** is under Downloads. Logic: `ShareManager` and `Handler.guest()` in `stream-api.py`; page: `static/share.html`.
+
+- **Code:** 192 random bits. `/home/pi/kodi-stream-shares.json` (0600) keeps only the SHA-256, so a link is shown once,
+  when it is made. The service log hides codes; the nginx access logs (VPS, box) do contain them.
+- **Way in:** `location ~ ^/s/…` in `vps/stream.nellika.io.conf` is the only part without a sign-in: a closed list of
+  paths, rewritten to `/api/share/<code>/…`. It overwrites `X-Auth-*` (a request *without* `X-Auth-User` is the owner's)
+  and sets `X-Share-Guest`; the box answers a request with that mark from `/api/share/` only. The box nginx is unchanged:
+  segments, poster and hls.js go out through `X-Accel-Redirect` after the check.
+- **Guests** get no library ids or file paths, write no progress (their browser remembers the position itself) and never
+  get the original file: a title that would play `direct` is remuxed to HLS, so that expiry can end it. No download
+  button; as with any video on the web, someone who knows how can still record the stream.
+- **Streams:** one per link (opening it elsewhere ends the first). All places taken: the guest is refused. A signed-in
+  person who needs a place takes a guest's first; the same goes for the 4K limit while the TV plays 4K.
+- **End:** every request checks the deadline, and a running stream ends within 5 s of it. Stop sharing works at once.
+- A link belongs to the file that was shared: when Kodi's id points to another file (title replaced by another copy, id
+  reused), it says "not available".
+- API (owner, JSON): `GET /api/shares`, `POST /api/shares {"type","id","days"}`, `POST /api/shares/revoke {"id"}`.
+- Deploy: `scripts/deploy.sh` (box), then `vps/deploy.sh`.

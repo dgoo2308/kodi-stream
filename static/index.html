@@ -117,6 +117,7 @@
   #detail .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-top:10px; }
   #detail button, #detail select { background:#222; color:var(--fg); border:1px solid #444; border-radius:8px; padding:8px 12px; font-size:15px; }
   #detail button.primary { background:var(--acc); color:#000; border-color:var(--acc); font-weight:600; }
+  #dUrl { flex:1 1 260px; min-width:0; max-width:560px; background:#222; color:var(--fg); border:1px solid #444; border-radius:8px; padding:8px 10px; font-size:15px; }
   #detail .info { color:var(--mut); font-size:13px; }
   .empty { color:var(--mut); padding:30px; text-align:center; }
 </style>
@@ -161,7 +162,15 @@
   <div class="row">
     <button id="dPrep" title="Prepare a phone-friendly MP4 of this title at the chosen quality; it appears under Downloads with a Save link">⬇ Download</button>
     <a id="dOrig" class="btn" href="#" style="display:none" title="The original file as it is on the box (large)">⬇ Original file</a>
+    <button id="dShare" style="display:none" title="A link for someone without an account: this title only, for a limited time">🔗 Share</button>
+    <select id="dDays" style="display:none"></select>
     <span class="info" id="dDlMsg"></span>
+  </div>
+  <div class="row" id="dLink" style="display:none">
+    <input id="dUrl" readonly aria-label="Share link">
+    <button id="dCopy">Copy</button>
+    <button id="dSend" style="display:none">Send…</button>
+    <span class="info" id="dUntil"></span>
   </div>
 </div>
 
@@ -308,7 +317,7 @@ async function loadDownloads() {
   if (tab !== 'dl') return;
   const r = await api('/downloads').catch(() => ({ jobs: [] }));
   if (tab !== 'dl') return;
-  const grid = $('#grid'); grid.innerHTML = '';
+  const grid = $('#grid');
   const box = document.createElement('div'); box.className = 'dl';
   box.innerHTML = `<div class="info" style="color:var(--mut)">Open a title and tap “⬇ Download”: the box prepares a phone-friendly MP4, then a Save link appears here. Files stay on the box for a week.` +
     (r.free_gb != null ? ` ${r.free_gb} GB free.` : '') + `</div>`;
@@ -324,7 +333,10 @@ async function loadDownloads() {
     el.querySelector('button').onclick = async () => { await post('/download/delete', { name: j.name }); loadDownloads(); };
     box.appendChild(el);
   }
-  grid.appendChild(box);
+  const links = document.createElement('div'); links.className = 'dl'; links.style.marginBottom = '14px';
+  await shareList(links);
+  if (tab !== 'dl') return;
+  grid.innerHTML = ''; grid.append(links, box);
   if (r.jobs.some(j => j.state === 'running' || j.state === 'queued')) dlTimer = setTimeout(loadDownloads, 3000);
 }
 
@@ -359,6 +371,7 @@ async function openItem(it) {
   bigPic($('#dPoster'), it);
   $('#dTitle').textContent = cur.title; $('#dInfo').textContent = 'Probing…'; if (!detailOn()) pushLayer('detail');
   $('#detail').classList.add('on');
+  $('#dLink').style.display = 'none';
   $('#dDlMsg').textContent = ''; $('#dOrig').style.display = 'none'; $('#dResume').style.display = 'none';
   $('#dPlay').focus({ preventScroll: true });
   const d = await api(`/item/${it.type}/${it.id}`);
@@ -415,6 +428,50 @@ $('#dPrep').onclick = async () => {
   closeDetail();
   setTab('dl');
 };
+
+// ---------------- share links (owner only): one title for someone without an account, see /api/shares
+let shareDays = null;   // null: this person may not share
+const until = t => new Date(t * 1000).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' });
+const days = n => n === 1 ? '1 day' : n % 7 ? n + ' days' : n === 7 ? '1 week' : n / 7 + ' weeks';
+api('/shares').then(r => {
+  if (!r.allowed) return;
+  shareDays = r.days; $('#dShare').style.display = '';
+}).catch(() => {});
+$('#dShare').onclick = () => {
+  const sel = $('#dDays');
+  sel.innerHTML = shareDays.map(n => `<option value="${n}">${days(n)}</option>`).join('');
+  sel.selectedIndex = -1;
+  openPicker(sel, 'Anyone with the link can watch this for', $('#dShare'), async v => {
+    const it = cur;
+    $('#dDlMsg').textContent = 'Making the link…';
+    const r = await post('/shares', { type: it.type, id: it.id, days: Number(v) }).catch(() => ({ error: 'No answer from the box' }));
+    if (cur !== it) return;
+    $('#dDlMsg').textContent = r.error || '';
+    if (r.error) return;
+    $('#dUrl').value = r.url; $('#dLink').style.display = '';
+    $('#dUntil').textContent = `Works until ${until(r.expires)}. Copy it now, it is shown only once. Stop it under Downloads.`;
+    $('#dSend').style.display = navigator.share ? '' : 'none';
+    $('#dCopy').textContent = 'Copy'; $('#dCopy').focus({ preventScroll: true });
+  });
+};
+$('#dCopy').onclick = async () => {
+  const f = $('#dUrl');
+  // no clipboard API on http://kodi.local: select + copy the old way
+  try { await navigator.clipboard.writeText(f.value); } catch (e) { f.focus(); f.select(); if (!document.execCommand('copy')) return; }
+  $('#dCopy').textContent = 'Copied ✓';
+};
+$('#dSend').onclick = () => navigator.share({ url: $('#dUrl').value }).catch(() => {});
+async function shareList(box) {
+  if (!shareDays) return;
+  const r = await api('/shares').catch(() => ({ items: [] }));
+  box.innerHTML = r.items.length ? '<b>Shared links</b>' : '';
+  for (const l of r.items) {
+    const el = document.createElement('div'); el.className = 'job';
+    el.innerHTML = `<div class="name">${esc(l.title)}<small>until ${until(l.expires)} · ${l.watching ? 'watching now' : l.played ? 'last played ' + until(l.played) : 'not played yet'}</small></div><button>Stop sharing</button>`;
+    el.querySelector('button').onclick = async e => { e.target.disabled = true; await post('/shares/revoke', { id: l.id }); shareList(box); };
+    box.appendChild(el);
+  }
+}
 
 // ---------------- Back = browser history. A TV remote's Back key (and a phone's back gesture) only
 // ever goes back in history, so every layer we open (episode list, detail sheet, player, picker) is a
@@ -1002,7 +1059,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'posters-1';
+const BUILD = 'share-1';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {

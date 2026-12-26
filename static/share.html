@@ -1,0 +1,213 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<title>Shared video</title>
+<link rel="icon" href="data:,">
+<!-- What someone with a share link sees (no account): one title, nothing else. Served by stream-api.py
+     (Handler.guest) at /s/<code>; every request below stays under that address. -->
+<style>
+  :root { color-scheme: dark; --bg:#111; --fg:#eee; --mut:#999; --acc:#4da3ff; }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; background:var(--bg); color:var(--fg); font:16px/1.45 -apple-system, system-ui, sans-serif;
+         display:flex; align-items:center; justify-content:center; padding:20px; }
+  [hidden] { display:none !important; }
+  #card { display:flex; gap:24px; flex-wrap:wrap; max-width:760px; width:100%; }
+  #poster { width:min(240px, 45vw); border-radius:10px; align-self:flex-start; background:#222; }
+  #side { flex:1 1 280px; min-width:0; }
+  h1 { font-size:24px; line-height:1.25; margin:0 0 6px; overflow-wrap:anywhere; }
+  .mut { color:var(--mut); font-size:14px; }
+  label { display:flex; gap:10px; align-items:center; margin-top:12px; }
+  label span { flex:0 0 76px; color:var(--mut); }
+  select { flex:1; min-width:0; }
+  button, select { background:#222; color:var(--fg); border:1px solid #444; border-radius:8px; padding:9px 12px; font:inherit; }
+  button { cursor:pointer; }
+  button.primary { background:var(--acc); color:#000; border-color:var(--acc); font-weight:600; }
+  :focus-visible { outline:3px solid var(--acc); outline-offset:2px; }
+  #go { display:flex; gap:10px; flex-wrap:wrap; margin:20px 0 12px; }
+  #note { font-size:19px; text-align:center; }
+  #player { position:fixed; inset:0; background:#000; }
+  video { position:absolute; inset:0; width:100%; height:100%; object-fit:contain; }
+  #bar { position:absolute; left:0; right:0; bottom:0; display:flex; gap:10px; align-items:center; flex-wrap:wrap; font-size:14px;
+         padding:24px 14px calc(12px + env(safe-area-inset-bottom, 0px)); background:linear-gradient(to top, #000e, #0000); }
+  #bar button { padding:7px 11px; }
+  #seek { flex:1; min-width:140px; }
+  #msg { color:#fc6; flex-basis:100%; }
+  #msg:empty { display:none; }
+  #player.quiet { cursor:none; }
+  #player.quiet #bar { opacity:0; pointer-events:none; transition:opacity .25s; }
+</style>
+</head>
+<body>
+<div id="note" role="status">Loading…</div>
+<main id="card" hidden>
+  <img id="poster" alt="" hidden>
+  <div id="side">
+    <h1 id="title"></h1>
+    <div class="mut" id="facts"></div>
+    <label><span>Audio</span><select id="audio"></select></label>
+    <label><span>Subtitles</span><select id="sub"><option value="">Off</option></select></label>
+    <label><span>Quality</span><select id="quality"></select></label>
+    <div id="go"><button class="primary" id="resume" hidden></button><button class="primary" id="play">Play</button></div>
+    <div class="mut" id="until"></div>
+  </div>
+</main>
+<div id="player" hidden>
+  <video id="video" playsinline autoplay></video>
+  <div id="bar">
+    <button id="pause" aria-label="Play or pause">⏸</button>
+    <span id="now">0:00</span>
+    <input id="seek" type="range" min="0" max="1000" value="0" aria-label="Position">
+    <span id="end">0:00</span>
+    <button id="back">−15s</button><button id="fwd">+30s</button>
+    <button id="full" aria-label="Full screen">⛶</button>
+    <button id="stop">Stop</button>
+    <span id="msg" role="status"></span>
+  </div>
+</div>
+<script>
+const $ = id => document.getElementById(id), video = $('video');
+const BASE = location.pathname.replace(/\/$/, ''), POS = 'ks.shared.' + BASE.slice(-12);
+const fmt = s => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+  return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
+async function call(path, body) {
+  try {
+    const r = await fetch(BASE + path, body && { method: 'POST', keepalive: true, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch (e) { return { error: 'No connection. Please try again.', offline: true }; }
+}
+const B2T = { ger: 'deu', dut: 'nld', fre: 'fra', chi: 'zho', cze: 'ces', gre: 'ell', baq: 'eus', rum: 'ron', may: 'msa',
+  per: 'fas', arm: 'hye', alb: 'sqi', bur: 'mya', geo: 'kat', ice: 'isl', mac: 'mkd', mao: 'mri', slo: 'slk', tib: 'bod', wel: 'cym' };
+function trackName(t) {
+  const c = (t.lang || '').toLowerCase(); let n = c && c !== 'und' ? c : 'Unknown';
+  try { if (n === c) n = new Intl.DisplayNames(['en'], { type: 'language' }).of(B2T[c] || c) || c; } catch (e) {}
+  return n + (t.title ? ` (${t.title})` : '') + (t.channels > 2 ? ` · ${t.channels} channels` : '');
+}
+const option = (sel, value, text) => { const o = document.createElement('option'); o.value = value; o.textContent = text; sel.append(o); };
+const store = v => { try { if (v === undefined) return Number(localStorage.getItem(POS)) || 0; localStorage.setItem(POS, Math.floor(v)); } catch (e) { return 0; } };
+const say = text => { $('note').textContent = text; $('note').hidden = false; $('card').hidden = true; };
+
+let duration = 0, offset = 0, sess = null, hls = null, gen = 0, polled = 0, dragging = false, track = null, over = false, want = 0;
+const pos = () => sess ? offset + (video.currentTime || 0) : want;   // want: where a stream is being started
+const HLS = new Promise(done => { const s = document.createElement('script'); s.src = BASE + '/hls.min.js'; s.onload = s.onerror = done; document.head.append(s); });
+
+(async () => {
+  const d = await call('/info');
+  if (d.error) return say(d.error);
+  if (!d.available) return say('This video is not available at the moment.');
+  duration = d.duration;
+  $('title').textContent = d.title; $('facts').textContent = fmt(duration);
+  $('until').textContent = 'You can watch this until ' + new Date(d.expires * 1000).toLocaleString([], { weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' }) + '.';
+  if (d.poster) { $('poster').onload = () => $('poster').hidden = false; $('poster').src = BASE + '/poster'; }
+  d.audio.forEach(t => option($('audio'), t.key, trackName(t)));
+  if (d.default_audio != null) $('audio').value = d.default_audio;
+  d.subs.map(t => [t.key, trackName(t)]).sort((a, b) => a[1].localeCompare(b[1])).forEach(o => option($('sub'), ...o));
+  d.qualities.forEach(n => option($('quality'), n, n)); $('quality').value = d.default_quality;
+  offerResume();
+  $('note').hidden = true; $('card').hidden = false;
+})();
+function offerResume() {
+  const at = store(), on = at > 60 && at < duration * 0.95;
+  $('resume').hidden = !on; $('resume').textContent = 'Resume at ' + fmt(at);
+  $('play').textContent = on ? 'Play from start' : 'Play'; $('play').classList.toggle('primary', !on);
+}
+
+async function start(at) {
+  const g = ++gen;
+  $('player').hidden = false; $('msg').textContent = 'Starting…'; $('end').textContent = fmt(duration); over = false; showBar();
+  want = at; sess = null; video.pause(); if (hls) { hls.destroy(); hls = null; }
+  const r = await call('/play', { offset: at, audio: $('audio').value === '' ? null : Number($('audio').value), sub: $('sub').value || null, quality: $('quality').value });
+  if (g !== gen) { if (r.session && $('player').hidden) call('/stop', { session: r.session }); return; }
+  if (r.error) return end(r.error);
+  let s = r;
+  for (let n = 0; !s.ready; n++) {
+    if (!s.alive || n > 60) return end('This video could not be started.');
+    await new Promise(res => setTimeout(res, 500));
+    const now = await call('/session?id=' + r.session);
+    if (g !== gen) return;
+    if (now.session) s = now; else if (!now.offline) return end(now.ended || now.error);
+  }
+  await HLS;
+  if (g !== gen) return;
+  sess = s; offset = r.offset;
+  $('msg').textContent = ''; polled = Date.now(); subtitles(g, r.session);
+  const url = `${BASE}/hls/${r.session}/master.m3u8`;
+  if (window.Hls && Hls.isSupported()) {
+    hls = new Hls({ startPosition: 0, maxBufferLength: 120, maxMaxBufferLength: 600, backBufferLength: 120, maxBufferSize: 200e6 });
+    hls.loadSource(url); hls.attachMedia(video);
+    hls.on(Hls.Events.MANIFEST_PARSED, () => video.play().catch(() => {}));
+    hls.on(Hls.Events.FRAG_LOADED, poll);
+    hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal) { polled = 0; poll(); if (d.type === 'networkError') setTimeout(() => hls && !over && hls.startLoad(), 2000); else end('This browser could not play the video.'); } });
+  } else if (video.canPlayType('application/vnd.apple.mpegurl')) {
+    // iPhone: starts an unfinished playlist near its end, so go back to its start
+    video.addEventListener('loadedmetadata', () => { if (video.currentTime > 1) video.currentTime = 0; }, { once: true });
+    video.src = url; video.play().catch(() => {});
+  } else end('This browser can not play the video.');
+}
+// the stream is over (link expired, box busy, ...): say why, keep the place
+function end(why) { over = true; gen++; if (hls) hls.stopLoad(); video.pause(); $('msg').textContent = why; showBar(); }
+function poll() {   // tells the box that someone still watches
+  if (!sess || over || Date.now() - polled < 5000) return;
+  polled = Date.now(); const id = sess.session;
+  call('/session?id=' + id).then(s => {
+    if (!sess || sess.session !== id || over || s.offline) return;
+    if (s.session) sess = s; else end(s.ended || s.error);
+  });
+}
+async function subtitles(g, id) {
+  if (track) { track.mode = 'hidden'; [...(track.cues || [])].forEach(c => track.removeCue(c)); }
+  if (!$('sub').value) return;
+  track = track || video.addTextTrack('subtitles', 'Subtitles', 'und'); track.mode = 'showing';
+  for (let from = 0; g === gen;) {
+    const r = await call(`/subs?id=${id}&from=${from}`);
+    if (g !== gen || !r.cues) return;
+    for (const [a, b, text] of r.cues) try { track.addCue(new VTTCue(a, b, text)); } catch (e) {}
+    from = r.next; if (r.done) return;
+    await new Promise(res => setTimeout(res, 1000));
+  }
+}
+function seek(t) {
+  t = Math.max(0, Math.min(duration - 5, t));
+  if (sess && !over && t >= offset && t <= (sess.complete ? duration : sess.produced - 4)) video.currentTime = t - offset;
+  else start(t);
+}
+function stop() {
+  gen++; store(pos());
+  if (sess) call('/stop', { session: sess.session });
+  if (hls) { hls.destroy(); hls = null; }
+  video.pause(); video.removeAttribute('src'); video.load(); sess = null;
+  if (document.fullscreenElement) document.exitFullscreen();
+  $('player').hidden = true; offerResume();
+}
+let barTimer;
+function showBar() {
+  $('player').classList.remove('quiet'); clearTimeout(barTimer);
+  barTimer = setTimeout(() => { if (!video.paused) $('player').classList.add('quiet'); }, 4000);
+}
+setInterval(() => {
+  if ($('player').hidden || !sess) return;
+  if (!dragging) { $('now').textContent = fmt(pos()); $('seek').value = duration ? 1000 * pos() / duration : 0; }
+  if (!video.paused) store(pos());
+  poll();
+}, 1000);
+$('play').onclick = () => start(0);
+$('resume').onclick = () => start(store());
+$('stop').onclick = stop;
+$('pause').onclick = () => over ? start(pos()) : video.paused ? video.play().catch(() => {}) : video.pause();
+$('back').onclick = () => seek(pos() - 15); $('fwd').onclick = () => seek(pos() + 30);
+$('seek').oninput = e => { dragging = true; $('now').textContent = fmt(duration * e.target.value / 1000); };
+$('seek').onchange = e => { dragging = false; seek(duration * e.target.value / 1000); };
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen()
+  : $('player').requestFullscreen ? $('player').requestFullscreen() : video.webkitEnterFullscreen && video.webkitEnterFullscreen();
+video.onended = () => { if (sess) stop(); };
+video.onplay = () => { $('pause').textContent = '⏸'; showBar(); };
+video.onpause = () => { $('pause').textContent = '▶'; showBar(); };
+for (const ev of ['mousemove', 'touchstart', 'keydown', 'click']) $('player').addEventListener(ev, showBar, { passive: true });
+addEventListener('pagehide', () => { if (sess) { store(pos()); call('/stop', { session: sess.session }); } });
+addEventListener('pageshow', e => { if (e.persisted) location.reload(); });
+</script>
+</body>
+</html>
