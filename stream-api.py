@@ -1716,6 +1716,12 @@ class ShareManager:
 # ----------------------------------------------------------------------------- torrent repair
 class Refused(Exception):
     """A request that is understood but not allowed right now; the text is shown to the user."""
+    confirm = False
+
+
+class NeedsConfirm(Refused):
+    """Allowed when the user, having read the text, asks again with "confirm": true."""
+    confirm = True
 
 
 class RepairManager:
@@ -1777,6 +1783,32 @@ class RepairManager:
         except (OSError, ValueError):
             return False
 
+    @staticmethod
+    def kodi_file():
+        """The file Kodi is playing (also paused), None when it plays no video or is off."""
+        try:
+            players = kodi_rpc("Player.GetActivePlayers", {})["result"]
+        except (OSError, ValueError):       # Kodi is not running
+            return None
+        for p in players:
+            if p["type"] == "video":
+                item = kodi_rpc("Player.GetItem", {"playerid": p["playerid"], "properties": ["file"]})
+                return item["result"]["item"].get("file") or "?"
+        return None
+
+    def check_viewers(self, h, confirmed):
+        """A repair renames and rewrites the bad file, so never under someone who is watching it. Another film on the TV
+        may only stutter: verifying reads the same drive at full speed."""
+        t = self.rpc("torrent-get", ids=[h], fields=["downloadDir", "files"])["torrents"]
+        files = {os.path.realpath(os.path.join(x["downloadDir"], f["name"])) for x in t for f in x["files"]}
+        tv = self.kodi_file()
+        if tv and any(os.path.realpath(p) in files for p in re.sub("^stack://", "", tv).split(" , ")):
+            raise Refused("Kodi is playing this download right now. Try again after it.")
+        if any(os.path.realpath(s.meta["path"]) in files for s in list(SESSIONS.sessions.values())):
+            raise Refused("Someone is streaming this download right now. Try again later.")
+        if tv and not confirmed:
+            raise NeedsConfirm("Kodi is playing: it may stutter for a moment.")
+
     def save(self):
         tmp = CONFIG["repairs_json"] + ".tmp"
         with open(tmp, "w") as f:
@@ -1801,11 +1833,10 @@ class RepairManager:
         out.sort(key=lambda r: r["name"].lower())
         return {"allowed": True, "kodi_playing": self.kodi_playing(), "items": out}
 
-    def start(self, h):
+    def start(self, h, confirmed=False):
         if not re.match(r"^[0-9a-f]{40}$", h):
             raise Refused("Unknown download")
-        if self.kodi_playing():
-            raise Refused("Kodi is playing. Try again after the movie.")
+        self.check_viewers(h, confirmed)
         flagged = h in {i["torrent"]["hash"] for i in broken_media({"verify"})["items"]}
         with self.lock:
             if self.jobs.get(h, {}).get("phase") in self.ACTIVE:
@@ -2332,9 +2363,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.is_owner() or not (self.headers.get("Content-Type") or "").startswith("application/json"):
                     return self.send_json({"error": "Only the owner can repair downloads"}, 403)
                 try:
-                    REPAIRS.start(str(body.get("hash") or ""))
+                    REPAIRS.start(str(body.get("hash") or ""), body.get("confirm") is True)
                 except Refused as e:
-                    return self.send_json({"error": str(e)}, 409)
+                    return self.send_json({"error": str(e), "confirm": e.confirm}, 409)
                 return self.send_json({"ok": True})
             if p == "/api/stop":
                 SESSIONS.stop(str(body.get("session") or "") or None, str(body.get("client") or "")[:64] or None)

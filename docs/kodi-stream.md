@@ -445,7 +445,8 @@ HW transcode 4K HEVC→720p and 1080p H.264→720p, x264 (XviD), remux. Build re
 `services/library-health/www/`; logic: `RepairManager` in `stream-api.py`).
 
 - `GET /api/repairs` lists them, `POST /api/repair {"hash": ...}` starts one. Owner only (LAN, or sign-in
-  `owner_user`); refused while Kodi plays.
+  `owner_user`). Refused while Kodi plays or someone streams a file of that same torrent. While Kodi plays something
+  else it may stutter (a verify reads the drive at full speed): 409 with `"confirm": true`, send `"confirm": true` to go on.
 - Repair = `torrent-verify`, then `torrent-start`: Transmission downloads only the bad blocks. Transmission has no
   per-block check. State is kept in `/home/pi/kodi-stream-repairs.json`, so a restart continues where it was.
 - While a repair runs Transmission names the video `<name>.part`: Kodi can't open it, and a library clean in that
