@@ -1719,10 +1719,12 @@ class Refused(Exception):
 
 
 class RepairManager:
-    """Repairs torrents Transmission reports as corrupt: verify everything, then start, which downloads only
-    the bad blocks. While that runs Transmission names the file <video>.part, so Kodi can't open it.
-    Only "Piece #N is corrupt" qualifies. "No data found" means the files were deleted: verify + start would
-    download the whole torrent again, so those are never listed and never accepted."""
+    """Repairs torrents: verify everything, then start, which downloads only the bad blocks. While that runs
+    Transmission names the file <video>.part, so Kodi can't open it.
+    Two kinds qualify: those Transmission itself reports ("Piece #N is corrupt"), and those with a file the health
+    patrol flagged (job["flagged"]; Transmission only notices damage when it reads or verifies the bad part).
+    Never one with deleted files ("No data found", or some of its files gone): that would download them again."""
+    KEEP_CLEAN_S = 90 * 86400   # remember "verified, nothing bad": then the release itself is bad (broken_media)
     FIELDS = ["hashString", "name", "status", "error", "errorString", "recheckProgress", "leftUntilDone",
               "sizeWhenDone", "desiredAvailable", "peersSendingToUs", "rateDownload", "trackerStats"]
     ACTIVE = ("checking", "downloading")
@@ -1789,10 +1791,10 @@ class RepairManager:
                 j = self.jobs.get(h)
                 if self.corrupt(t) and not (j and j["phase"] in self.ACTIVE):
                     j = {"phase": "corrupt"}
-                if not j:
+                if not j or (j["phase"] not in self.ACTIVE and time.time() - j.get("t1", time.time()) > self.keep_s):
                     continue
                 out.append({"hash": h, "name": t["name"], "size": t["sizeWhenDone"], "phase": j["phase"],
-                            "error": t["errorString"], "checked": round(t["recheckProgress"], 3),
+                            "flagged": bool(j.get("flagged")), "error": t["errorString"], "checked": round(t["recheckProgress"], 3),
                             "left": t["leftUntilDone"], "bad": j.get("bad"), "available": t["desiredAvailable"],
                             "sending": t["peersSendingToUs"], "rate": t["rateDownload"], "stopped": t["status"] == 0,
                             "seeders": max([x.get("seederCount", -1) for x in t["trackerStats"]] or [-1])})
@@ -1804,16 +1806,18 @@ class RepairManager:
             raise Refused("Unknown download")
         if self.kodi_playing():
             raise Refused("Kodi is playing. Try again after the movie.")
+        flagged = h in {i["torrent"]["hash"] for i in broken_media({"verify"})["items"]}
         with self.lock:
             if self.jobs.get(h, {}).get("phase") in self.ACTIVE:
                 return
             t = self.torrents([h]).get(h)
             if not t:
                 raise Refused("This download is no longer in Transmission")
-            if not self.corrupt(t):
-                raise Refused("Transmission does not report this one as damaged")
+            corrupt = self.corrupt(t)
+            if not corrupt and not flagged:
+                raise Refused("Neither Transmission nor the health check reports this one as damaged")
             self.rpc("torrent-verify", ids=[h])
-            self.jobs[h] = {"phase": "checking", "t0": time.time(), "seen": False}
+            self.jobs[h] = {"phase": "checking", "t0": time.time(), "seen": False, "flagged": not corrupt}
             self.save()
             log("repair: verifying %s" % t["name"])
         self.watch()
@@ -1823,7 +1827,8 @@ class RepairManager:
         with self.lock:
             now = time.time()
             for h in [h for h, j in self.jobs.items()
-                      if j["phase"] not in self.ACTIVE and now - j.get("t1", 0) > self.keep_s]:
+                      if j["phase"] not in self.ACTIVE and now - j.get("t1", 0) >
+                      (self.KEEP_CLEAN_S if self.is_clean(j) else self.keep_s)]:
                 del self.jobs[h]
             active = [h for h, j in self.jobs.items() if j["phase"] in self.ACTIVE]
             if not active:
@@ -1845,7 +1850,8 @@ class RepairManager:
                         j.update(phase="failed", t1=now)
                         continue
                     j.update(phase="downloading", bad=t["leftUntilDone"])
-                    self.rpc("torrent-start", ids=[h])
+                    if t["leftUntilDone"] or not j.get("flagged"):  # nothing bad: leave it stopped if it was
+                        self.rpc("torrent-start", ids=[h])
                     log("repair: %s has %d bad bytes" % (t["name"], t["leftUntilDone"]))
                 if t["error"] == 3:
                     j.update(phase="failed", t1=now)
@@ -1854,6 +1860,16 @@ class RepairManager:
                     log("repair: %s is complete" % t["name"])
             self.save()
             return any(j["phase"] in self.ACTIVE for j in self.jobs.values())
+
+    @staticmethod
+    def is_clean(j):
+        return j["phase"] == "fixed" and bool(j.get("flagged")) and not j.get("bad")
+
+    def clean_since(self, h):
+        """When this torrent was last verified without finding anything bad (0 = never)."""
+        with self.lock:
+            j = self.jobs.get(h)
+            return j.get("t1", 0) if j and self.is_clean(j) else 0
 
     def watch(self):
         with self.lock:
@@ -1876,8 +1892,9 @@ class RepairManager:
 
 # ----------------------------------------------------------------------------- broken media list
 BROKEN_ACTIONS = {
-    "redownload": "The file is broken and Transmission no longer has it. Download this title again, then remove the old "
-                  "file and update the Kodi library.",
+    "redownload": "The file is broken and can't be repaired: Transmission no longer has it, or verified it as intact, so "
+                  "the release itself is bad (torrent.verified_intact: get a DIFFERENT release). Download this title again, "
+                  "then remove the old file and update the Kodi library.",
     "verify": "Transmission still has this download (torrent.hash). Verify it first: if that finds bad blocks, starting the "
               "torrent fetches only those. If it finds none, the release itself is bad: get a different release.",
     "check": "A few errors, may be hardly visible. Let a person look at the file before replacing it.",
@@ -1982,7 +1999,7 @@ def torrent_files():
     every "verify" would turn into a full "redownload"."""
     try:
         found = REPAIRS.rpc("torrent-get", fields=["hashString", "name", "downloadDir", "percentDone", "error",
-                                                   "errorString", "files"])["torrents"]
+                                                   "errorString", "files", "wanted", "trackerStats"])["torrents"]
     except Exception as e:
         log("broken: Transmission: %r" % e)
         raise Refused("Transmission does not answer, so the list can't be made. Try again later.")
@@ -1991,9 +2008,19 @@ def torrent_files():
         # error 3 without "is corrupt" = files deleted on purpose: the torrent can't be used to repair anything
         if t["error"] == 3 and "is corrupt" not in t["errorString"]:
             continue
+        info = {"hash": t["hashString"], "name": t["name"], "percent_done": round(100 * t["percentDone"], 1),
+                "seeders": max([x.get("seederCount", -1) for x in t["trackerStats"]] or [-1]),
+                "wanted": [os.path.join(t["downloadDir"], f["name"]) for f, w in zip(t["files"], t["wanted"]) if w]}
         for f in t["files"]:
-            out[os.path.realpath(os.path.join(t["downloadDir"], f["name"]))] = {
-                "hash": t["hashString"], "name": t["name"], "percent_done": round(100 * t["percentDone"], 1)}
+            out[os.path.realpath(os.path.join(t["downloadDir"], f["name"]))] = info
+    return out
+
+
+def torrent_state(t, checked):
+    """What the torrent of a file flagged at `checked` is good for (public part of torrent_files())."""
+    out = {k: v for k, v in t.items() if k != "wanted"}
+    out["verified_intact"] = REPAIRS.clean_since(t["hash"]) > checked
+    out["files_deleted"] = not all(os.path.exists(p) for p in t["wanted"])
     return out
 
 
@@ -2015,9 +2042,11 @@ def broken_media(action=None, verdict=None):
         if not os.path.exists(r["path"]):       # deleted on purpose: never ask to download it again
             continue
         t = torrents.get(os.path.realpath(r["path"]))
+        t = t and torrent_state(t, r["last_checked"] or 0)
+        repairable = bool(t) and not t["verified_intact"] and not t["files_deleted"]
         details = json.loads(r["details"] or "{}")
         try:
-            act, reason = judge(r, details, bool(t))
+            act, reason = judge(r, details, repairable)
         except OSError as e:
             act, reason = "check", "Could not look at the file: %s" % e.strerror
         items.append({"action": act, "reason": reason, "verdict": r["verdict"], "type": r["kind"], "id": r["kodi_id"],

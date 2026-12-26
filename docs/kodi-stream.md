@@ -450,7 +450,11 @@ HW transcode 4K HEVC→720p and 1080p H.264→720p, x264 (XviD), remux. Build re
   per-block check. State is kept in `/home/pi/kodi-stream-repairs.json`, so a restart continues where it was.
 - While a repair runs Transmission names the video `<name>.part`: Kodi can't open it, and a library clean in that
   time would drop the title. With no seeders it stays that way, so the page then asks for a second tap.
-- Only the error "Piece #N is corrupt" qualifies. "No data found" means the files were deleted; verify + start would
+- What qualifies: the error "Piece #N is corrupt", or a file the health check flagged while its torrent is still in
+  Transmission (`action: verify` below, **Verify & repair** in the page's problem list): Transmission notices damage only
+  when it reads or verifies the bad part. Verified and nothing bad = the release itself is bad; that is remembered for
+  90 days (`torrent.verified_intact`) and the action becomes `redownload` or `check`.
+- Refused when some files of the torrent were deleted: a repair would download them again. "No data found" means the files were deleted; verify + start would
   download the whole torrent again, so the API refuses it.
 
 ## List of broken media for an AI or script (2026-12-26)
@@ -460,7 +464,7 @@ only), with title, year, season/episode, imdb/tmdb/tvdb ids, path, quality, the 
 
 | action | meaning |
 |---|---|
-| `redownload` | broken, and Transmission no longer has it |
+| `redownload` | broken, and not in Transmission any more, or verified there as intact (then: a different release) |
 | `verify` | Transmission still has it (`torrent.hash`): verify first, only bad blocks are fetched; nothing bad = bad release |
 | `check` | a few errors: a person should look first |
 | `ignore` | false alarm (padding, harmless decoder messages) |
