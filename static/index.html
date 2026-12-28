@@ -151,6 +151,7 @@
     <label>Audio <select id="dAudio"></select></label>
     <label>Subtitles <select id="dSub"><option value="">Off</option></select></label>
     <label>Quality <select id="dQ"><option value="720p">720p</option><option value="540p">540p</option><option value="360p">360p</option></select></label>
+    <label>Format <select id="dV"><option value="auto">Auto</option><option value="hevc">x265 (less data)</option><option value="h264">H.264 (plays everywhere)</option></select></label>
     <label>Encoder <select id="dEnc"><option value="auto">Auto (HW when possible)</option><option value="x264">SW (x264)</option></select></label>
   </div>
   <div class="row">
@@ -158,6 +159,7 @@
     <button class="primary" id="dPlay">Play from start</button>
     <button id="dClose">Close</button>
     <select id="dStart" style="display:none"></select>
+    <select id="dAsk" style="display:none"><option value="yes">Yes, keep x265</option><option value="no">No, switch to H.264</option></select>
   </div>
   <div class="row">
     <button id="dPrep" title="Prepare a phone-friendly MP4 of this title at the chosen quality; it appears under Downloads with a Save link">⬇ Download</button>
@@ -186,6 +188,7 @@
     <button id="pAudio" class="pick" title="Audio"></button>
     <button id="pSub" class="pick" title="Subtitles"></button>
     <button id="pQ" class="pick" title="Quality"></button>
+    <button id="pV" class="pick" title="Video format"></button>
     <button id="bFull">⛶</button>
     <button id="bStop">Stop</button>
     <span id="msg"></span>
@@ -523,8 +526,84 @@ function streamEnded(reason) {
 function playBody(at) {
   const so = $('#dSub').selectedOptions[0]; if (so && so.value) rememberSub(so.dataset.lang);
   const audio = $('#dAudio').value === '' ? null : Number($('#dAudio').value);
-  return { type: cur.type, id: cur.id, offset: at, audio, sub: $('#dSub').value || null, enc: $('#dEnc').value, quality: $('#dQ').value, client: CLIENT };
+  return { type: cur.type, id: cur.id, offset: at, audio, sub: $('#dSub').value || null, enc: $('#dEnc').value, quality: $('#dQ').value, video: wantHevc() ? 'hevc' : 'h264', client: CLIENT };
 }
+// ---- video format. x265 needs 40-50 % less data for the same picture, but not every device plays it.
+// Auto = x265 when the browser says it can decode it AND it really played here: watchHevc() checks the
+// first seconds and goes back to H.264 at the same position when there is no picture, it hangs or it
+// stutters, and remembers that for this device. A TV can claim support and still show garbage, which no
+// script can see, so a TV asks once. Choosing x265 by hand tries again.
+const HEVC = 'video/mp4; codecs="hvc1.1.6.L93.B0"';
+const lsGet = k => { try { return localStorage.getItem(k); } catch (e) { return null; } };
+const lsSet = (k, v) => { try { if (v == null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch (e) {} };
+let hevcSays = false, hevcGen = 0, hevcOff = '';   // hevcOff: title that fell back on a device where x265 normally works
+(async () => {
+  const M = window.ManagedMediaSource || window.MediaSource, viaHls = window.Hls && Hls.isSupported();
+  hevcSays = viaHls ? !!(M && M.isTypeSupported(HEVC)) : !!video.canPlayType(HEVC);
+  if (!hevcSays || !navigator.mediaCapabilities) return;
+  try {
+    const i = await navigator.mediaCapabilities.decodingInfo({ type: viaHls ? 'media-source' : 'file',
+      video: { contentType: HEVC, width: 1280, height: 720, bitrate: 1500000, framerate: 25 } });
+    // iPhones say "not smooth" but do decode it in hardware: only a no to both counts
+    if (!i.supported || (!i.smooth && !i.powerEfficient)) hevcSays = false;
+  } catch (e) {}
+})();
+$('#dV').value = lsGet('ks.format') || 'auto'; if (!$('#dV').value) $('#dV').value = 'auto';
+$('#dV').onchange = () => {
+  lsSet('ks.format', $('#dV').value); hevcOff = '';
+  if ($('#dV').value === 'hevc') lsSet('ks.hevc', null);
+};
+function wantHevc() {
+  const f = $('#dV').value;
+  if ($('#dEnc').value === 'x264' || f === 'h264' || hevcOff === cur.type + cur.id) return false;
+  return f === 'hevc' || (hevcSays && lsGet('ks.hevc') !== 'bad');
+}
+function hevcFailed(why, sure) {
+  if (!sess || sess.codec !== 'hevc') return;
+  hevcGen++;
+  if (sure || lsGet('ks.hevc') !== 'ok') lsSet('ks.hevc', 'bad');
+  hevcOff = cur.type + cur.id;
+  if ($('#dV').value === 'hevc') { $('#dV').value = 'auto'; lsSet('ks.format', 'auto'); syncSel(); }
+  const note = why + ': switched to H.264';
+  seekTo(absPos(), true).then(() => {
+    if ($('#msg').textContent) return;   // a real error message stays
+    $('#msg').textContent = note; setTimeout(() => { if ($('#msg').textContent === note) $('#msg').textContent = ''; }, 8000);
+  });
+}
+function watchHevc() {
+  const gen = ++hevcGen;
+  if (!sess || sess.codec !== 'hevc') return;
+  const canCount = !!video.requestVideoFrameCallback, tv = document.documentElement.classList.contains('tv');
+  let pics = 0, played = 0, stuck = 0, last = video.currentTime, q0 = null, asked = false;
+  if (canCount) { const on = () => { if (gen === hevcGen && ++pics < 3) video.requestVideoFrameCallback(on); }; video.requestVideoFrameCallback(on); }
+  const t = setInterval(() => {
+    if (gen !== hevcGen) return clearInterval(t);
+    const now = video.currentTime, d = now - last; last = now;
+    if (video.paused || video.seeking || document.visibilityState !== 'visible') { stuck = 0; return; }
+    if (d > 0 && d < 3) { played += d; stuck = 0; }
+    else if (d === 0 && bufferedAhead() > 4 && ++stuck >= 8) { clearInterval(t); return hevcFailed('x265 does not start here'); }
+    if (played < 5) return;
+    // (the decoded-frames counter is no use for this: iPhones always report 0)
+    if (!video.videoWidth || (canCount && !pics)) { clearInterval(t); return hevcFailed('x265 gives no picture here'); }
+    const q = video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
+    if (!q0) q0 = q || {};
+    if (tv && !asked && played >= 10 && lsGet('ks.hevc') !== 'ok' && !menuOpen()) { asked = true; askPicture(gen); }
+    if (played < 20) return;
+    clearInterval(t);
+    const all = q ? q.totalVideoFrames - q0.totalVideoFrames : 0, lost = q ? q.droppedVideoFrames - q0.droppedVideoFrames : 0;
+    if (all > 100 && lost / all > 0.3) return hevcFailed('x265 stutters here');
+    if (!tv) lsSet('ks.hevc', 'ok');
+  }, 1000);
+}
+function askPicture(gen) {
+  const sel = $('#dAsk'); sel.selectedIndex = -1;
+  openPicker(sel, 'New video format (x265). Is the picture good?', $('#pV'), v => {
+    if (gen !== hevcGen) return;
+    if (v === 'yes') lsSet('ks.hevc', 'ok'); else hevcFailed('OK', true);
+  });
+  setTimeout(() => { if (menuOpen() && pick && pick.sel === sel) closePicker(); }, 20000);   // no answer: ask next time
+}
+video.addEventListener('error', () => { if (video.getAttribute('src') && !hls) hevcFailed('x265 does not play here'); });
 async function startPlay(at) {
   // an old page with a new box behaves half-broken (it happened with the subtitle change): before
   // playing, make sure this page is the deployed build, reload it if not
@@ -569,7 +648,7 @@ async function loadSubs(sid) {
 }
 function attach(url, at) {
   if (hls) { hls.destroy(); hls = null; }
-  sessEnded = false;
+  sessEnded = false; hevcGen++;
   const sid = (url.match(/\/hls\/([^/]+)\//) || [])[1];
   clearSubs();
   if (mode === 'direct') { video.src = url; video.currentTime = at || 0; video.play().catch(()=>{}); return; }
@@ -590,12 +669,15 @@ function attach(url, at) {
     hls.loadSource(url); hls.attachMedia(video);
     hls.on(Hls.Events.MANIFEST_PARSED, () => { video.play().catch(()=>{}); });
     hls.on(Hls.Events.FRAG_LOADED, () => pollSession());
-    hls.on(Hls.Events.ERROR, (e, d) => { if (d.fatal && !sessEnded) { $('#msg').textContent = 'stream error: ' + d.type; if (d.type === 'networkError') setTimeout(() => hls && hls.startLoad(), 1500); } });
+    hls.on(Hls.Events.ERROR, (e, d) => {
+      if (!sessEnded && sess && sess.codec === 'hevc' && ((d.fatal && d.type === 'mediaError') || /IncompatibleCodecs|AddCodec/i.test(d.details || '')))
+        return hevcFailed('x265 does not play here');
+      if (d.fatal && !sessEnded) { $('#msg').textContent = 'stream error: ' + d.type; if (d.type === 'networkError') setTimeout(() => hls && hls.startLoad(), 1500); } });
   };
   // wait for the master playlist to exist
   (async function poll(n) {
     const s = await api('/session' + (sid ? '?id=' + sid : ''));
-    if (s.ready) { sess = s; sessAt = Date.now(); loadSubs(sid); return start(); }
+    if (s.ready) { sess = s; sessAt = Date.now(); loadSubs(sid); start(); return watchHevc(); }
     if (!s.alive) { $('#msg').textContent = 'encoder stopped: ' + (s.error || 'see log'); return; }
     if (n < 40) setTimeout(() => poll(n+1), 500); else $('#msg').textContent = 'timeout waiting for stream';
   })(0);
@@ -652,7 +734,7 @@ async function seekTo(t, restart) {
   $('#msg').textContent = 'seeking…'; saveProgress();
   const res = await post('/play', playBody(t));
   if (res.error) { $('#msg').textContent = res.error; return; }
-  offset = res.offset; sess = res; $('#msg').textContent = ''; attach(res.url, t);
+  offset = res.offset; sess = res; $('#msg').textContent = ''; syncPlayerSubs(); attach(res.url, t);
 }
 $('#seek').oninput = e => { e.target.dragging = true; $('#tcur').textContent = fmt(duration * e.target.value / 1000); };
 $('#seek').onchange = e => { e.target.dragging = false; seekTo(duration * e.target.value / 1000); };
@@ -668,7 +750,7 @@ async function stopPlay(fromHistory) {
   saveProgress(); clearInterval(ticker); if (hls) { hls.destroy(); hls = null; } video.pause(); video.removeAttribute('src'); video.load();
   const sid = sess && sess.session;
   clearSubs();
-  sess = null; $('#player').classList.remove('on'); await post('/stop', { session: sid, client: CLIENT });
+  hevcGen++; sess = null; $('#player').classList.remove('on'); await post('/stop', { session: sid, client: CLIENT });
   const key = cur.type + cur.id; await load(!showId); focusCard(key);
 }
 
@@ -747,7 +829,7 @@ const detailOn = () => $('#detail').classList.contains('on');
 
 // every <select> on the page becomes a button that opens the picker; the hidden <select> keeps the
 // value, so filters / play / downloads read it exactly as before
-const SEL_TITLES = { dAudio: 'Audio', dSub: 'Subtitles', dQ: 'Quality', dEnc: 'Encoder', fSort: 'Sort', fGenre: 'Genre' };
+const SEL_TITLES = { dAudio: 'Audio', dSub: 'Subtitles', dQ: 'Quality', dV: 'Format', dEnc: 'Encoder', fSort: 'Sort', fGenre: 'Genre' };
 function syncSel() {
   for (const id of Object.keys(SEL_TITLES)) {
     const s = $('#' + id), o = s.options[s.selectedIndex];
@@ -870,11 +952,12 @@ if (/SmartTV|SMART-TV|Web0S|webOS|NetCast|Tizen|BRAVIA|AFT|CrKey|Android TV/i.te
 
 // in-player audio / subtitle / quality buttons: same picker on the detail sheet's selects, a change
 // restarts the stream at the current position
-const PICKS = { '#pAudio': ['#dAudio', 'Audio'], '#pSub': ['#dSub', 'Subtitles'], '#pQ': ['#dQ', 'Quality'] };
+const PICKS = { '#pAudio': ['#dAudio', 'Audio'], '#pSub': ['#dSub', 'Subtitles'], '#pQ': ['#dQ', 'Quality'], '#pV': ['#dV', 'Format'] };
 function syncPlayerSubs() {
   for (const [pid, [did, name]] of Object.entries(PICKS)) {
     const p = $(pid), d = $(did), o = d.options[d.selectedIndex];
     p.textContent = name === 'Subtitles' ? 'Subs: ' + (d.value ? (o ? o.textContent.trim() : '') : 'off') : (o ? o.textContent.trim() : name);
+    if (name === 'Format') p.textContent = sess && sess.codec === 'hevc' ? 'x265' : 'H.264';   // what really plays
     p.style.display = d.options.length > 1 ? '' : 'none';
   }
 }
@@ -882,7 +965,7 @@ for (const [pid, [did, name]] of Object.entries(PICKS)) $(pid).onclick = e => {
   e.stopPropagation();
   if (menuOpen() && pick && pick.from === $(pid)) return closePicker();
   openPicker($(did), name, $(pid), () => {
-    if (did === '#dQ') $('#dQ').onchange();
+    if (did === '#dQ' || did === '#dV') $(did).onchange();
     syncSel(); syncPlayerSubs(); seekTo(absPos(), true);
   });
 };
@@ -1059,7 +1142,7 @@ setTab('movie').then(() => { if (document.documentElement.classList.contains('tv
 // TV browsers keep serving the page from memory (history / back-forward cache), so a deployed fix may
 // never arrive: every 2 minutes, and when the page is shown again, compare this build with the server's
 // and reload when it changed (never during playback or with a menu open).
-const BUILD = 'share-1';
+const BUILD = 'x265-1';
 async function checkBuild(beforePlay) {
   if (!beforePlay && (playerOn() || menuOpen() || detailOn())) return false;
   try {

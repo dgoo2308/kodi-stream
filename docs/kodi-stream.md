@@ -38,6 +38,16 @@ fast as the box can (`pace_readrate: 0`; N = `-readrate N`; legacy `pace_realtim
 paused viewer never loses the place and a slow link can buffer ahead (~1.1 GB/h at 720p in the run
 dir, wiped on stop/start). Before this the window was 8 x 4 s with `-re` + `delete_segments`: a pause
 longer than ~30 s let the unseen segments be deleted and the player jumped to the live edge.
+**x265 (since 2026-12-28).** `/api/play` takes `"video": "hevc"`; the unified chain then encodes with `hevc_rkmpp`
+(same VEPU580, same load, 8-bit Main) at `hevc_bitrates` (720p 1.5 Mbps instead of 2.5, same measured quality) and the
+session is fMP4 HLS tagged `hvc1` (`init_0.mp4` + `seg_0_*.mp4`). Sources outside the unified chain, direct/remux, share
+links, downloads and pages that don't ask stay H.264; `allow_hevc: false` switches it off. The page's **Format** choice
+(title sheet + player) is per device: Auto = x265 when the browser claims it and it really played here. `watchHevc()`
+goes back to H.264 at the same position when there is no picture (5 s), it hangs (8 s) or > 30 % of the frames drop
+(20 s) and remembers it (`localStorage ks.hevc` = ok/bad); a TV asks "Is the picture good?" after 10 s. iPhones report
+`totalVideoFrames` 0 always, so pictures are counted with `requestVideoFrameCallback`. The encoder is not bit-repeatable
+(idle runs differ too): judge it with SSIM, not checksums. Known, H.264 too: with copied AAC audio the video can start a
+few seconds after the sound (audio starts at the previous keyframe; Waterworld at 900 s: 3.6 s).
 Seek inside the produced range = plain player seek; outside it = new session at the offset (page keeps
 absolute time). Quality per session: `720p` 2.5 Mbps / `540p` 1.2 Mbps / `360p` 0.6 Mbps
 (`qualities`); a source only plays direct/remux when it already fits the chosen quality. Text subtitles (embedded or `.srt` beside the

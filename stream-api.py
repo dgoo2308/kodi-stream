@@ -85,6 +85,11 @@ CONFIG = {
     # selectable stream/download quality: name -> [max width, video bitrate, audio bitrate]
     "qualities": {"720p": [1280, "2500k", "128k"], "540p": [960, "1200k", "96k"], "360p": [640, "600k", "64k"]},
     "default_quality": "720p",
+    # x265 (HEVC) streams for devices that play them: same encoder block and load as H.264, 40-50 % less data for
+    # the same measured quality (720p test 2026-12-28; the 540p/360p rates follow the same ratio). The page asks
+    # for it per device; only the unified HW chain makes it. False: always H.264.
+    "allow_hevc": True,
+    "hevc_bitrates": {"720p": "1500k", "540p": "750k", "360p": "400k"},
     "download_dir": "/home/pi/kodi-stream-dl",  # prepared MP4 downloads (nginx internal alias /dlcache/)
     "download_keep_days": 7,
     "download_max_gb": 30,
@@ -759,10 +764,15 @@ def kodi_playing_4k():
         return False
 
 
-def unified_cmd(path, probe, offset, q, pace=()):
-    """Video-only H.264 mpegts on stdout from the unified chain. Single input: audio is muxed
-    downstream, as with the other encoders."""
+def unified_cmd(path, probe, offset, q, pace=(), codec="h264"):
+    """Video-only H.264 (or HEVC, 8-bit Main) mpegts on stdout from the unified chain. Single input:
+    audio is muxed downstream, as with the other encoders."""
     v = probe["video"]
+    if codec == "hevc":
+        vcodec = ["-c:v", "hevc_rkmpp", "-b:v", CONFIG["hevc_bitrates"].get(q[0]) or str(int(bitrate_bps(q[2]) * 0.6)),
+                  "-profile:v", "main", "-tier", "main"]
+    else:
+        vcodec = ["-c:v", "h264_rkmpp", "-b:v", q[2], "-profile:v", "high"]
     dev = decoder_device(probe)
     ow, oh, fps = video_geometry(v, q[1])
     ss = ["-ss", "%.3f" % offset] if offset > 0 else []
@@ -773,8 +783,7 @@ def unified_cmd(path, probe, offset, q, pace=()):
             "-extra_hw_frames", str(CONFIG["extra_hw_frames_unified"]),
             *ss, "-i", path, "-map", "0:%d" % v["index"], "-an", "-sn",
             "-vf", "scale_rkrga=w=%d:h=%d:format=nv12:force_original_aspect_ratio=0" % (ow, oh),
-            "-c:v", "h264_rkmpp", "-b:v", q[2], "-g", str(int(round(fps * 2))), "-profile:v", "high",
-            "-f", "mpegts", "-"]
+            *vcodec, "-g", str(int(round(fps * 2))), "-f", "mpegts", "-"]
 
 
 def mem_available_kb():
@@ -790,13 +799,15 @@ _SESSION_SEQ = [0]
 
 
 class Session:
-    def __init__(self, kind, ident, meta, probe, offset, audio_idx, sub_sel, mode, enc="rkmpp", q=None, client=None):
+    def __init__(self, kind, ident, meta, probe, offset, audio_idx, sub_sel, mode, enc="rkmpp", q=None, client=None,
+                 codec="h264"):
         _SESSION_SEQ[0] += 1
         self.id = "%d%02d" % (int(time.time() * 1000), _SESSION_SEQ[0] % 100)
         self.client = client          # the browser that owns this stream (one stream per device)
         self.share = None             # id of the share link this stream belongs to (a guest's stream)
         self.last_seen = time.time()  # last poll from that browser
         self.enc = enc
+        self.codec = codec            # what the device gets: "h264" or "hevc"
         self.q = q or quality(None)
         self.kind, self.ident, self.meta, self.probe = kind, ident, meta, probe
         self.offset, self.audio_idx, self.sub_sel, self.mode = offset, audio_idx, sub_sel, mode
@@ -826,7 +837,7 @@ class Session:
         alive = (self.chunked and self.producer is not None and self.producer.is_alive()) \
             or any(p.poll() is None for p in self.procs)
         return {"session": self.id, "type": self.kind, "id": self.ident, "title": self.meta.get("title"),
-                "mode": self.mode, "enc": self.enc, "quality": self.q[0], "offset": self.offset,
+                "mode": self.mode, "enc": self.enc, "codec": self.codec, "quality": self.q[0], "offset": self.offset,
                 "duration": self.probe["duration"], "produced": self.offset + produced, "complete": complete,
                 "alive": alive, "error": self.error,
                 "ready": os.path.exists(os.path.join(self.dir, "master.m3u8")),
@@ -934,7 +945,8 @@ class SessionManager:
                 self.ended_share.pop(old, None)
             log("session %s ended: %s" % (sid, reason))
 
-    def start(self, kind, ident, offset, audio_idx, sub_sel, enc="rkmpp", qname=None, client=None, share=None):
+    def start(self, kind, ident, offset, audio_idx, sub_sel, enc="rkmpp", qname=None, client=None, share=None,
+              codec="h264"):
         """share: id of a share link. Such a guest has one stream per link, never the file itself (direct),
         and never takes the place of someone who is signed in; those may take a guest's place."""
         meta = item(kind, ident)
@@ -956,6 +968,8 @@ class SessionManager:
         enc = effective_encoder(enc, mode, probe)
         if enc == "unified":
             mode = "transcode-hw"   # decide() marks 10-bit as transcode-sw; the unified chain decodes it in HW
+        if codec != "hevc" or enc != "unified" or not CONFIG["allow_hevc"]:
+            codec = "h264"          # remux passes H.264 through, x264 makes it
         with self.lock:
             # this device's previous stream (seek / track change / next title) makes way first
             for sid, old in list(self.sessions.items()):
@@ -984,7 +998,7 @@ class SessionManager:
                 self._end(sid, "another device started a stream (limit %d at a time)" % CONFIG["max_sessions"])
             if mode == "transcode-sw" and mem_available_kb() < CONFIG["min_mem_available_kb"]:
                 raise RuntimeError("not enough free memory for a software-decode session")
-            s = Session(kind, ident, meta, probe, offset, audio_idx, sub_sel, mode, enc, q, client)
+            s = Session(kind, ident, meta, probe, offset, audio_idx, sub_sel, mode, enc, q, client, codec)
             s.share = share
             os.makedirs(s.dir)
             self._launch(s, path)
@@ -1179,10 +1193,14 @@ class SessionManager:
         sub_args, var_map = [], "v:0,a:0"
         # EVENT playlist: every segment stays until the session stops (a rolling window deleted
         # the segments a paused viewer had not reached yet, and players then jumped to the live edge)
+        # browsers take HEVC only from fragmented MP4 tagged hvc1; H.264 stays MPEG-TS as before
+        hevc = s.codec == "hevc"
+        seg = ["-tag:v", "hvc1", "-hls_segment_type", "fmp4", "-hls_fmp4_init_filename", "init_0.mp4"] if hevc \
+            else ["-hls_segment_type", "mpegts"]
         hls = ["-f", "hls", "-hls_time", str(CONFIG["hls_time"]), "-hls_list_size", "0",
-               "-hls_playlist_type", "event", "-hls_flags", "independent_segments", "-hls_segment_type", "mpegts",
+               "-hls_playlist_type", "event", "-hls_flags", "independent_segments", *seg,
                "-master_pl_name", "master.m3u8", "-var_stream_map", var_map,
-               "-hls_segment_filename", "seg_%v_%05d.ts", "stream_%v.m3u8"]
+               "-hls_segment_filename", "seg_%v_%05d." + ("mp4" if hevc else "ts"), "stream_%v.m3u8"]
         audio = audio_args(s.probe, s.audio_idx, s.q[3])
         if s.mode == "remux":
             cmd = [CONFIG["ffmpeg_encode"], "-nostdin", "-hide_banner", "-loglevel", "warning", *pace, *ss,
@@ -1193,7 +1211,7 @@ class SessionManager:
         # Stages 1+2 — decode -> raw NV12 pipe -> video-only encode -> H.264 mpegts pipe
         # (unified: one process does decode + RGA3 scale + h264_rkmpp, no raw pipe)
         if s.enc == "unified":
-            dec, enc = None, unified_cmd(path, s.probe, s.offset, s.q, pace)
+            dec, enc = None, unified_cmd(path, s.probe, s.offset, s.q, pace, s.codec)
         else:
             dec, enc = transcode_cmds(path, s.probe, s.offset, s.q, s.mode, s.enc, pace)
         # Stage 3 — mux encoded video (copy) + audio (AAC) into HLS. Mainline ffmpeg, no MPP. Input 0 =
@@ -2372,7 +2390,8 @@ class Handler(BaseHTTPRequestHandler):
                                      body.get("audio"), body.get("sub") or None,
                                      (body.get("enc") if (CONFIG.get("allow_hw_encoder") and body.get("enc") in ("auto", "x264", "rkmpp"))
                                       else CONFIG["default_encoder"]), body.get("quality"),
-                                     str(body.get("client") or "")[:64] or None)
+                                     str(body.get("client") or "")[:64] or None,
+                                     codec="hevc" if body.get("video") == "hevc" else "h264")
                 return self.send_json(res)
             if p == "/api/download":
                 return self.send_json(DOWNLOADS.add(body["type"], int(body["id"]), body.get("quality"),
